@@ -1,140 +1,365 @@
 # Stellar ROSCA
 
-[![Status](https://img.shields.io/badge/status-🚧%20In%20Development-yellow)](https://github.com/cybermax4200/stellar-rosca)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Node](https://img.shields.io/badge/node-18%2B-brightgreen)](https://nodejs.org/)
-[![Rust](https://img.shields.io/badge/rust-stable-orange)](https://rustup.rs/)
-[![Good First Issues](https://img.shields.io/github/issues/cybermax4200/stellar-rosca/good%20first%20issue)](https://github.com/cybermax4200/stellar-rosca/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22)
+<div align="center">
+
+![Status](https://img.shields.io/badge/status-In%20Development-yellow?style=for-the-badge)
+![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
+![Stellar](https://img.shields.io/badge/Stellar-Soroban-7D00FF?style=for-the-badge&logo=stellar)
+![Rust](https://img.shields.io/badge/Rust-2021-000000?style=for-the-badge&logo=rust)
+![Node](https://img.shields.io/badge/Node.js-18%2B-339933?style=for-the-badge&logo=nodedotjs)
+![Next.js](https://img.shields.io/badge/Next.js-14-000000?style=for-the-badge&logo=nextdotjs)
 
 **Decentralized savings circles (ROSCAs) built on Stellar and Soroban.**
 
----
+[Overview](#-overview) • [Features](#-features) • [Quick Start](#-quick-start) • [API](#-api-reference) • [Smart Contract](#-smart-contract) • [Contributing](#-contributing) • [Roadmap](#-roadmap)
 
-## What is a ROSCA?
-
-A Rotating Savings and Credit Association (ROSCA) is a group savings model where members contribute a fixed amount each cycle, and one member receives the entire pool — rotating until everyone has received a payout. Known as _Chamas_ in Kenya, _Susus_ in West Africa, and _Tontines_ across the diaspora, ROSCAs are a vital financial tool for millions of people worldwide.
-
-Traditional ROSCAs rely on trust and physical proximity. This project puts the logic on-chain: contributions are enforced by a Soroban smart contract, funds are held in a multisig treasury, and the payout rotation is transparent and tamper-resistant.
+</div>
 
 ---
 
-## How It Works
+## 📋 Table of Contents
+
+- [Overview](#-overview)
+- [Features](#-features)
+- [Architecture](#-architecture)
+- [Tech Stack](#-tech-stack)
+- [Quick Start](#-quick-start)
+- [Project Structure](#-project-structure)
+- [Smart Contract](#-smart-contract)
+- [API Reference](#-api-reference)
+- [Testing](#-testing)
+- [Deployment](#-deployment)
+- [Contributing](#-contributing)
+- [Roadmap](#-roadmap)
+- [FAQ](#-faq)
+- [License](#-license)
+
+---
+
+## 🌍 Overview
+
+**Stellar ROSCA** is a decentralized implementation of the Rotating Savings and Credit Association — a group savings model where members contribute a fixed amount each cycle and one member receives the entire pool, rotating until everyone has been paid out.
+
+Known as _Chamas_ in Kenya, _Susus_ in West Africa, and _Tontines_ across the diaspora, ROSCAs are a vital financial tool for millions of people worldwide. Traditional ROSCAs rely on trust and physical proximity. This project puts the logic on-chain.
+
+### Why Stellar ROSCA?
+
+- 🔒 **Trustless** — contribution rules and payout logic enforced by a Soroban smart contract, not a person
+- 🏦 **Multisig treasury** — group funds held in a Stellar multisig account; no single member can drain it
+- 🌐 **Globally accessible** — anyone with a Stellar wallet can participate
+- ⚡ **Fast and cheap** — Stellar settles in ~5 seconds at a fraction of a cent per transaction
+- 📖 **Transparent** — every contribution and payout is an immutable on-chain record
+
+---
+
+## ✨ Features
+
+### Smart Contract
+
+- ✅ Create ROSCA groups with configurable members, contribution amount, and cycle length
+- ✅ Deterministic recipient queue shuffled at group creation
+- ✅ Per-cycle contribution tracking with duplicate prevention
+- ✅ Token escrow — funds held in contract until payout is triggered
+- ✅ Automated payout to next recipient when all members have contributed
+- ✅ Cycle advancement and group completion detection
+- ✅ On-chain events for every state change
+
+### Backend API
+
+- ✅ Group creation with Stellar multisig treasury provisioning
+- ✅ Contribution submission — builds and signs Stellar payment transactions
+- ✅ All-contributed detection per cycle
+- ✅ RESTful JSON API with proper error codes
+
+### Frontend _(in progress)_
+
+- 🚧 Group dashboard
+- 🚧 Contribution tracking UI
+- 🚧 Cycle progress visualization
+- 🚧 Wallet integration
+
+---
+
+## 🏗️ Architecture
 
 ```
-1. Admin creates a group  →  defines members, contribution amount, cycle length
-2. Members contribute     →  each member sends their fixed amount to the contract
-3. Payout triggers        →  the full pool is sent to the next recipient in the queue
-4. Cycle repeats          →  until every member has received exactly one payout
+┌─────────────────────────────────────────────────────────────┐
+│                  Frontend (Next.js / React)                  │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐      │
+│  │  Group Card  │  │Cycle Progress│  │  Dashboard   │      │
+│  └──────────────┘  └──────────────┘  └──────────────┘      │
+└─────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌─────────────────────────────────────────────────────────────┐
+│                  Backend API (Node.js / Express)             │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐      │
+│  │ Group Routes │  │ Contribution │  │Stellar Client│      │
+│  └──────────────┘  └──────────────┘  └──────────────┘      │
+└─────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌─────────────────────────────────────────────────────────────┐
+│                  Stellar Network (Soroban)                   │
+│  ┌──────────────────────────────────────────────────────┐   │
+│  │              ROSCA Contract (Rust)                   │   │
+│  │  - create_group()       - trigger_payout()           │   │
+│  │  - contribute()         - get_group_status()         │   │
+│  │  - get_current_recipient()                           │   │
+│  └──────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-```mermaid
-sequenceDiagram
-    participant M1 as Member 1
-    participant M2 as Member 2
-    participant M3 as Member 3
-    participant SC as Soroban Contract
+### Contribution + Payout Flow
 
-    Note over M1,M3: Cycle 1 — all members contribute
-    M1->>SC: contribute()
-    M2->>SC: contribute()
-    M3->>SC: contribute()
-    Note right of SC: All contributed — trigger_payout()
-    SC-->>M2: Full pool disbursed (recipient from queue)
-
-    Note over M1,M3: Cycle 2 — contributions reset
-    M1->>SC: contribute()
-    M2->>SC: contribute()
-    M3->>SC: contribute()
-    SC-->>M3: Full pool disbursed
-
-    Note over M1,M3: Cycle 3 — final cycle
-    M1->>SC: contribute()
-    M2->>SC: contribute()
-    M3->>SC: contribute()
-    SC-->>M1: Full pool disbursed
-    Note right of SC: status set to Completed
+```
+Member 1        Member 2        Member 3        Backend         Contract
+   │               │               │               │               │
+   ├─POST /contribute──────────────►               │               │
+   │               │               │  recordContribution()         │
+   │               │               │               ├─token.transfer►
+   │               │               │               ◄─Contrib event─┤
+   ◄─{ txHash, allContributed: false }─────────────┤               │
+   │               │               │               │               │
+   │               ├─POST /contribute──────────────►               │
+   │               │               │               ├─token.transfer►
+   │               │               │               ◄─Contrib event─┤
+   │               ◄─{ txHash, allContributed: false }─────────────┤
+   │               │               │               │               │
+   │               │               ├─POST /contribute──────────────►
+   │               │               │               ├─token.transfer►
+   │               │               │               ◄─AllCtrb event─┤
+   │               │               ◄─{ txHash, allContributed: true }
+   │               │               │               │               │
+   │               │               │  POST /payout │               │
+   │               │               │               ├─trigger_payout►
+   │               │               │               │  verify + pay │
+   │               │               │               ◄─Payout event──┤
+   │               │               │               │  cycle++      │
 ```
 
 ---
 
-## Project Structure
+## 🛠️ Tech Stack
 
-```
-stellar-rosca/
-├── contracts/
-│   └── rosca/              # Soroban smart contract (Rust)
-│       └── src/lib.rs      # create_group, contribute, trigger_payout, ...
-├── backend/
-│   └── src/
-│       ├── index.js        # Express server entry point
-│       ├── group.js        # Group creation logic
-│       ├── contribution.js # Contribution recording + Stellar tx submission
-│       ├── stellar.js      # Horizon client, multisig account helpers
-│       └── routes/
-│           └── groups.js   # REST API routes
-├── frontend/               # Next.js + TailwindCSS dashboard (in progress)
-├── docs/
-│   ├── architecture.md     # System design, contract layout, security model
-│   └── api.md              # Full API reference
-└── CONTRIBUTING.md
-```
+### Smart Contract
 
----
+| Technology      | Version | Purpose                          |
+| --------------- | ------- | -------------------------------- |
+| **Rust**        | 2021    | Contract language                |
+| **Soroban SDK** | 20.0.0  | Stellar smart contract framework |
 
-## Tech Stack
+### Backend
 
-| Layer          | Technology                                  |
-| -------------- | ------------------------------------------- |
-| Smart contract | Rust, Soroban SDK 20                        |
-| Backend        | Node.js 18, Express, `@stellar/stellar-sdk` |
-| Frontend       | Next.js 14, React 18, TailwindCSS           |
-| Network        | Stellar Testnet to Mainnet                  |
+| Technology               | Version | Purpose                     |
+| ------------------------ | ------- | --------------------------- |
+| **Node.js**              | 18+     | Runtime                     |
+| **Express**              | 4.19    | HTTP framework              |
+| **@stellar/stellar-sdk** | 11.3    | Stellar network interaction |
+| **Jest**                 | 29      | Testing                     |
+
+### Frontend
+
+| Technology      | Version | Purpose         |
+| --------------- | ------- | --------------- |
+| **Next.js**     | 14      | React framework |
+| **React**       | 18      | UI              |
+| **TailwindCSS** | 3.4     | Styling         |
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
-Prerequisites: [Node.js 18+](https://nodejs.org/), [Rust](https://rustup.rs/), [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli)
+**Prerequisites:** [Node.js 18+](https://nodejs.org/) · [Rust](https://rustup.rs/) · [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli)
+
+### 1. Clone and configure
 
 ```bash
-# 1. Clone and configure
 git clone https://github.com/cybermax4200/stellar-rosca.git
 cd stellar-rosca
 cp backend/.env.example backend/.env
+# Edit backend/.env — set STELLAR_NETWORK, HORIZON_URL, etc.
 ```
 
-```bash
-# 2. Install dependencies
-cd backend && npm install && cd ../frontend && npm install && cd ..
+### 2. Install dependencies
 
-# 3. Start the backend
+```bash
+cd backend && npm install && cd ..
+cd frontend && npm install && cd ..
+```
+
+### 3. Start the backend
+
+```bash
 cd backend && npm run dev
 ```
 
-Confirm it's running:
+Verify it's running:
 
 ```bash
 curl http://localhost:3000/health
 # { "status": "ok", "network": "testnet" }
 ```
 
+### 4. Start the frontend _(optional)_
+
+```bash
+cd frontend && npm run dev
+# http://localhost:3001
+```
+
 ---
 
-## API
+## 📁 Project Structure
 
-Base URL: `http://localhost:3000/api`
+```
+stellar-rosca/
+├── contracts/
+│   └── rosca/
+│       ├── src/
+│       │   └── lib.rs          # Contract logic — create_group, contribute, trigger_payout
+│       └── Cargo.toml
+├── backend/
+│   ├── src/
+│   │   ├── index.js            # Express server entry point
+│   │   ├── group.js            # Group creation + in-memory store
+│   │   ├── contribution.js     # Contribution recording + Stellar tx submission
+│   │   ├── stellar.js          # Horizon client, multisig account helpers
+│   │   └── routes/
+│   │       └── groups.js       # REST route handlers
+│   ├── tests/
+│   │   ├── group.test.js
+│   │   └── contribution.test.js
+│   └── package.json
+├── frontend/
+│   ├── components/             # React components
+│   ├── pages/                  # Next.js pages
+│   └── styles/
+├── docs/
+│   ├── architecture.md         # Full system design + security model
+│   └── api.md                  # Complete API reference
+├── .github/
+│   └── ISSUE_TEMPLATE/
+│       ├── bug_report.md
+│       └── feature_request.md
+└── CONTRIBUTING.md
+```
 
-| Method | Endpoint                 | Status | Description                          |
-| ------ | ------------------------ | ------ | ------------------------------------ |
-| `POST` | `/groups/create`         | Live   | Create a group and multisig treasury |
-| `POST` | `/groups/:id/contribute` | Live   | Submit a member contribution         |
-| `GET`  | `/groups/:id/status`     | Stub   | Get group state                      |
-| `POST` | `/groups/:id/payout`     | Stub   | Trigger cycle payout                 |
-| `GET`  | `/groups/:id/members`    | Stub   | List group members                   |
+---
 
-Full request/response docs with curl examples: [docs/api.md](docs/api.md)
+## 📜 Smart Contract
 
-### Create a group
+The `rosca` Soroban contract is the on-chain source of truth. It handles authorization, token escrow, and payout logic. Written in Rust, compiled to WASM.
+
+### Contract Functions
+
+#### `create_group`
+
+Creates a new ROSCA group and shuffles the recipient queue.
+
+```rust
+pub fn create_group(
+    env: Env,
+    admin: Address,       // group administrator
+    token: Address,       // token contract for contributions
+    members: Vec<Address>,
+    contribution_amount: i128,
+    cycle_duration_days: u32,
+) -> u32                  // returns group_id
+```
+
+#### `contribute`
+
+Transfers tokens from a member to the contract escrow and records the contribution.
+
+```rust
+pub fn contribute(
+    env: Env,
+    group_id: u32,
+    member: Address,
+    amount: i128,
+)
+```
+
+#### `trigger_payout`
+
+Verifies all members have contributed, transfers the full pot to the next recipient, and advances the cycle.
+
+```rust
+pub fn trigger_payout(env: Env, group_id: u32)
+```
+
+#### `get_current_recipient`
+
+Returns the address of the member scheduled to receive the payout this cycle.
+
+```rust
+pub fn get_current_recipient(env: Env, group_id: u32) -> Address
+```
+
+#### `get_group_status`
+
+Returns the full group state.
+
+```rust
+pub fn get_group_status(env: Env, group_id: u32) -> Group
+```
+
+### Error Codes
+
+| Code                 | Error                                           | Description |
+| -------------------- | ----------------------------------------------- | ----------- |
+| `GroupNotFound`      | Group does not exist in storage                 |
+| `NotAMember`         | Caller is not a member of the group             |
+| `AlreadyContributed` | Member has already contributed this cycle       |
+| `NotAllContributed`  | Payout attempted before all members contributed |
+| `GroupCompleted`     | All cycles have finished                        |
+
+### Events
+
+| Topic                   | Data                         | Emitted when            |
+| ----------------------- | ---------------------------- | ----------------------- |
+| `(GroupCrtd, group_id)` | `(admin, group_id)`          | Group created           |
+| `(Contrib, group_id)`   | `(member, cycle, amount)`    | Member contributes      |
+| `(AllCtrb, group_id)`   | `(group_id, cycle)`          | All members contributed |
+| `(Payout, group_id)`    | `(recipient, cycle, amount)` | Payout sent             |
+
+### Build and Deploy
+
+```bash
+# Build
+cd contracts/rosca
+stellar contract build
+
+# Deploy to testnet
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/rosca.wasm \
+  --source <YOUR_SECRET_KEY> \
+  --network testnet
+```
+
+The command prints the contract ID — save it in `backend/.env` as `CONTRACT_ID`.
+
+---
+
+## 📡 API Reference
+
+Base URL: `http://localhost:3000/api` · All amounts in **stroops** (1 XLM = 10,000,000 stroops)
+
+| Method | Endpoint                 | Status  | Description                      |
+| ------ | ------------------------ | ------- | -------------------------------- |
+| `GET`  | `/health`                | ✅ Live | Server health check              |
+| `POST` | `/groups/create`         | ✅ Live | Create group + multisig treasury |
+| `POST` | `/groups/:id/contribute` | ✅ Live | Submit member contribution       |
+| `GET`  | `/groups/:id/status`     | 🚧 Stub | Get group state                  |
+| `POST` | `/groups/:id/payout`     | 🚧 Stub | Trigger cycle payout             |
+| `GET`  | `/groups/:id/members`    | 🚧 Stub | List group members               |
+
+Full docs with typed request/response bodies and curl examples: [docs/api.md](docs/api.md)
+
+### Quick Examples
+
+**Create a group**
 
 ```bash
 curl -X POST http://localhost:3000/api/groups/create \
@@ -147,48 +372,17 @@ curl -X POST http://localhost:3000/api/groups/create \
   }'
 ```
 
-### Contribute
+**Contribute**
 
 ```bash
-curl -X POST http://localhost:3000/api/groups/<group-id>/contribute \
+curl -X POST http://localhost:3000/api/groups/<id>/contribute \
   -H "Content-Type: application/json" \
-  -d '{
-    "memberSecret": "SMEMBER...",
-    "amount": 10000000
-  }'
-```
-
-> Amounts are in **stroops** — 1 XLM = 10,000,000 stroops.
-
----
-
-## Smart Contract
-
-The `rosca` Soroban contract is the on-chain source of truth. It handles authorization, token escrow, and payout logic.
-
-| Function                | Auth   | Description                                                |
-| ----------------------- | ------ | ---------------------------------------------------------- |
-| `create_group`          | admin  | Creates group, shuffles recipient queue, emits event       |
-| `contribute`            | member | Transfers tokens to escrow, tracks per-cycle contributions |
-| `trigger_payout`        | none   | Verifies all contributed, pays out pot, advances cycle     |
-| `get_current_recipient` | none   | Returns next recipient address                             |
-| `get_group_status`      | none   | Returns full group state                                   |
-
-**Build and deploy**
-
-```bash
-cd contracts/rosca
-stellar contract build
-
-stellar contract deploy \
-  --wasm target/wasm32v1-none/release/rosca.wasm \
-  --source <YOUR_SECRET_KEY> \
-  --network testnet
+  -d '{ "memberSecret": "SMEMBER...", "amount": 10000000 }'
 ```
 
 ---
 
-## Running Tests
+## 🧪 Testing
 
 ```bash
 # Backend — Jest with mocked Stellar SDK
@@ -198,35 +392,107 @@ cd backend && npm test
 cd contracts/rosca && cargo test
 ```
 
----
-
-## Roadmap
-
-- [x] Phase 1 — Soroban contract core (`create_group`, `contribute`, `trigger_payout`)
-- [x] Phase 2 — Backend API and Stellar SDK integration
-- [ ] Phase 3 — Frontend dashboard (group management, contribution tracking)
-- [ ] Phase 4 — Persistent database (replace in-memory store)
-- [ ] Phase 5 — Mainnet deployment and security audit
+Current: **8 passing tests** across group creation and contribution flows.
 
 ---
 
-## Docs
+## 🚢 Deployment
 
-- [Architecture](docs/architecture.md) — system design, contract internals, sequence diagram, security model
-- [API Reference](docs/api.md) — all endpoints, typed request/response bodies, curl examples
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full deploy walkthrough. Quick reference:
+
+```bash
+cd contracts/rosca
+stellar contract build
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/rosca.wasm \
+  --source <YOUR_SECRET_KEY> \
+  --network testnet
+```
+
+For frontend deployment, run `npm run build` inside `/frontend` and deploy the `.next` output to Vercel or any Node-compatible host.
 
 ---
 
-## Contributing
+## 🤝 Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for full setup instructions, how to run tests, how to deploy the contract to testnet, and PR guidelines.
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for full setup, test, and deploy instructions.
 
-- Branch naming: `feature/`, `fix/`, or `docs/` prefix
-- Commits: [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `test:`)
-- Every PR needs a test and a linked issue
+### How to contribute
+
+1. Fork the repo
+2. Create a branch: `git checkout -b feature/your-feature`
+3. Make your changes and write tests
+4. Ensure everything passes: `npm test` / `cargo test`
+5. Commit using [Conventional Commits](https://www.conventionalcommits.org/): `feat: add your feature`
+6. Open a PR referencing the relevant issue: `Closes #42`
+
+### Branch naming
+
+| Type    | Pattern                     |
+| ------- | --------------------------- |
+| Feature | `feature/short-description` |
+| Bug fix | `fix/short-description`     |
+| Docs    | `docs/short-description`    |
+
+[![Good First Issues](https://img.shields.io/github/issues/cybermax4200/stellar-rosca/good%20first%20issue)](https://github.com/cybermax4200/stellar-rosca/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22)
 
 ---
 
-## License
+## 🗺️ Roadmap
+
+### Phase 1 — Smart Contract Core ✅
+
+- [x] `create_group`, `contribute`, `trigger_payout`
+- [x] Token escrow and multisig treasury
+- [x] On-chain events
+
+### Phase 2 — Backend API ✅
+
+- [x] Group creation endpoint
+- [x] Contribution endpoint with Stellar tx submission
+- [x] Jest test suite with mocked SDK
+
+### Phase 3 — Frontend Dashboard _(in progress)_
+
+- [ ] Group management UI
+- [ ] Contribution tracking and cycle progress
+- [ ] Wallet integration
+
+### Phase 4 — Persistence
+
+- [ ] Replace in-memory store with PostgreSQL or MongoDB
+- [ ] Transaction history and audit log
+
+### Phase 5 — Mainnet
+
+- [ ] Security audit
+- [ ] Mainnet deployment
+- [ ] Verifiable randomness for recipient queue (Pyth Entropy)
+
+---
+
+## ❓ FAQ
+
+**What is a ROSCA?**
+A group savings model where members contribute a fixed amount each cycle and one member receives the full pool, rotating until everyone has been paid out.
+
+**Do I need to write code to use this?**
+To run a group today you interact via the API or frontend. No Rust or Solidity knowledge needed.
+
+**Which network is supported?**
+Stellar testnet for development. Mainnet deployment is planned for Phase 5 after a security audit.
+
+**What happens if a member doesn't contribute?**
+The contract blocks the payout until all members have contributed. A deadline + slash mechanism is planned for Phase 4.
+
+**Why is the recipient queue not truly random?**
+True randomness isn't available on-chain — every validator must reproduce the same result. The queue is shuffled using a deterministic LCG seeded from the ledger timestamp. A production deployment will use a verifiable randomness oracle.
+
+**Where are group funds held?**
+In the Soroban contract as escrow until `trigger_payout` is called. The multisig treasury account adds a second layer — no single member can move funds unilaterally.
+
+---
+
+## 📄 License
 
 [MIT](LICENSE)
