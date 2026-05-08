@@ -1,6 +1,6 @@
 # stellar-rosca
 
-[![Status](https://img.shields.io/badge/status-🚧%20In%20Development-yellow)](https://github.com/escelit/stellar-rosca)
+[![Status](https://img.shields.io/badge/status-🚧%20In%20Development-yellow)](https://github.com/cybermax4200/stellar-rosca)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 **Decentralized savings circles on Stellar**

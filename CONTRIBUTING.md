@@ -17,7 +17,7 @@ cargo install --locked stellar-cli --features opt
 
 ```bash
 # 1. Clone the repo
-git clone https://github.com/your-org/stellar-rosca.git
+git clone https://github.com/cybermax4200/stellar-rosca.git
 cd stellar-rosca
 
 # 2. Install backend dependencies
@@ -65,7 +65,7 @@ soroban contract build
 
 # Deploy to testnet (requires a funded account)
 soroban contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/rosca.wasm \
+  --wasm target/wasm32v1-none/release/rosca.wasm \
   --source <YOUR_SECRET_KEY> \
   --network testnet
 ```
