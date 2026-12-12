@@ -1,14 +1,10 @@
 const { Keypair } = require("@stellar/stellar-sdk");
 
-// ── Mocks ────────────────────────────────────────────────────────────────────
-
-// Mock the Stellar server so no real network calls are made
 jest.mock("../src/stellar", () => ({
   initStellarServer: jest.fn(() => ({
     loadAccount: jest.fn(async (publicKey) => ({
       id: publicKey,
       sequence: "1000",
-      // Minimal account object the TransactionBuilder needs
       incrementSequenceNumber: jest.fn(),
       sequenceNumber: jest.fn(() => "1000"),
       accountId: jest.fn(() => publicKey),
@@ -16,9 +12,11 @@ jest.mock("../src/stellar", () => ({
     fetchBaseFee: jest.fn(async () => 100),
     submitTransaction: jest.fn(async () => ({ hash: "mock-tx-hash-abc123" })),
   })),
+  getNetworkPassphrase: jest.fn(() => "Test SDF Network ; September 2015"),
+  buildPaymentXdr: jest.fn(),
+  submitHorizonSignedXdr: jest.fn(),
 }));
 
-// Mock TransactionBuilder and Operation.payment to bypass Stellar address validation
 jest.mock("@stellar/stellar-sdk", () => {
   const actual = jest.requireActual("@stellar/stellar-sdk");
   return {
@@ -33,7 +31,6 @@ jest.mock("@stellar/stellar-sdk", () => {
     })),
     Operation: {
       ...actual.Operation,
-      // Skip real address validation in unit tests
       payment: jest.fn().mockReturnValue({ type: "payment" }),
     },
     Memo: {
@@ -43,37 +40,35 @@ jest.mock("@stellar/stellar-sdk", () => {
   };
 });
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
 const {
   recordContribution,
   checkAllContributed,
 } = require("../src/contribution");
-const groupModule = require("../src/group");
+const store = require("../src/store");
 
-/**
- * Seeds the in-memory groups store with a test group and returns it.
- */
-function seedGroup(memberPublicKeys) {
-  const groupId = "test-group-" + Date.now();
+function seedGroup(memberPublicKeys, overrides = {}) {
+  const groupId = "test-group-" + Date.now() + "-" + Math.random();
   const group = {
     id: groupId,
-    admin: "GADMIN",
+    admin: Keypair.random().publicKey(),
     members: memberPublicKeys,
     contributionAmount: 10_000_000,
     cycleDurationDays: 7,
     currentCycle: 1,
+    totalCycles: memberPublicKeys.length,
     recipientQueue: [...memberPublicKeys],
-    groupAccountPublicKey: "GTREASURY123",
+    groupAccountPublicKey: Keypair.random().publicKey(),
     createdAt: Date.now(),
+    cycleStartedAt: Date.now(),
     status: "active",
     contributions: {},
+    receivedMembers: [],
+    transactions: [],
+    ...overrides,
   };
-  groupModule._groups.set(groupId, group);
+  store.saveGroup(group);
   return groupId;
 }
-
-// ── Tests ────────────────────────────────────────────────────────────────────
 
 describe("recordContribution()", () => {
   const member1 = Keypair.random();
@@ -81,11 +76,10 @@ describe("recordContribution()", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    // Clear the in-memory store between tests
-    groupModule._groups.clear();
+    store.clear();
   });
 
-  test("Test 1: valid contribution returns txHash", async () => {
+  test("valid contribution returns txHash and updates state", async () => {
     const groupId = seedGroup([member1.publicKey(), member2.publicKey()]);
 
     const result = await recordContribution(
@@ -95,14 +89,11 @@ describe("recordContribution()", () => {
     );
 
     expect(result).toHaveProperty("txHash", "mock-tx-hash-abc123");
-    expect(result).toHaveProperty("groupStatus");
-    expect(result.groupStatus.contributedThisCycle).toContain(
-      member1.publicKey(),
-    );
+    expect(result.groupStatus.contributedThisCycle).toContain(member1.publicKey());
     expect(result.groupStatus.allContributed).toBe(false);
   });
 
-  test("Test 2: throws if member is not in the group", async () => {
+  test("throws if member is not in the group", async () => {
     const outsider = Keypair.random();
     const groupId = seedGroup([member1.publicKey(), member2.publicKey()]);
 
@@ -111,10 +102,36 @@ describe("recordContribution()", () => {
     ).rejects.toThrow("not part of group");
   });
 
-  test("Test 3: allContributed is true after all members contribute", async () => {
+  test("throws if member has already contributed in the current cycle", async () => {
     const groupId = seedGroup([member1.publicKey(), member2.publicKey()]);
 
-    // First member contributes
+    await recordContribution(groupId, member1.secret(), 10_000_000);
+    await expect(
+      recordContribution(groupId, member1.secret(), 10_000_000),
+    ).rejects.toThrow("already contributed");
+  });
+
+  test("throws if contribution amount does not match group contributionAmount", async () => {
+    const groupId = seedGroup([member1.publicKey(), member2.publicKey()]);
+
+    await expect(
+      recordContribution(groupId, member1.secret(), 5_000_000),
+    ).rejects.toThrow("must equal");
+  });
+
+  test("throws if group is already completed", async () => {
+    const groupId = seedGroup([member1.publicKey(), member2.publicKey()], {
+      status: "completed",
+    });
+
+    await expect(
+      recordContribution(groupId, member1.secret(), 10_000_000),
+    ).rejects.toThrow("not active");
+  });
+
+  test("allContributed is true after all members contribute", async () => {
+    const groupId = seedGroup([member1.publicKey(), member2.publicKey()]);
+
     const result1 = await recordContribution(
       groupId,
       member1.secret(),
@@ -122,7 +139,6 @@ describe("recordContribution()", () => {
     );
     expect(result1.groupStatus.allContributed).toBe(false);
 
-    // Second member contributes
     const result2 = await recordContribution(
       groupId,
       member2.secret(),
@@ -137,7 +153,7 @@ describe("checkAllContributed()", () => {
   const member2 = Keypair.random();
 
   beforeEach(() => {
-    groupModule._groups.clear();
+    store.clear();
   });
 
   test("returns false when no contributions exist", () => {

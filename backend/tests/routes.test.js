@@ -1,0 +1,206 @@
+const { Keypair } = require("@stellar/stellar-sdk");
+
+jest.mock("../src/stellar", () => {
+  const { Keypair: KP } = require("@stellar/stellar-sdk");
+  return {
+    initStellarServer: jest.fn(() => ({
+      loadAccount: jest.fn(async (publicKey) => ({
+        id: publicKey,
+        sequence: "1000",
+        incrementSequenceNumber: jest.fn(),
+        sequenceNumber: jest.fn(() => "1000"),
+        accountId: jest.fn(() => publicKey),
+      })),
+      fetchBaseFee: jest.fn(async () => 100),
+      submitTransaction: jest.fn(async () => ({ hash: "route-mock-tx-hash" })),
+    })),
+    createMultisigAccount: jest.fn(async () => ({
+      groupAccountPublicKey: KP.random().publicKey(),
+      groupAccountSecretKey: KP.random().secret(),
+    })),
+    getNetworkPassphrase: jest.fn(() => "Test SDF Network ; September 2015"),
+    buildPaymentXdr: jest.fn(),
+    submitHorizonSignedXdr: jest.fn(),
+  };
+});
+
+jest.mock("@stellar/stellar-sdk", () => {
+  const actual = jest.requireActual("@stellar/stellar-sdk");
+  return {
+    ...actual,
+    TransactionBuilder: jest.fn().mockImplementation(() => ({
+      addOperation: jest.fn().mockReturnThis(),
+      addMemo: jest.fn().mockReturnThis(),
+      setTimeout: jest.fn().mockReturnThis(),
+      build: jest.fn().mockReturnValue({
+        sign: jest.fn(),
+      }),
+    })),
+    Operation: {
+      ...actual.Operation,
+      payment: jest.fn().mockReturnValue({ type: "payment" }),
+    },
+    Memo: {
+      ...actual.Memo,
+      text: jest.fn().mockReturnValue({ type: "text", value: "mocked" }),
+    },
+  };
+});
+
+const app = require("../src/index");
+const store = require("../src/store");
+
+describe("HTTP API Routes", () => {
+  let server;
+  let baseUrl;
+
+  const admin = Keypair.random();
+  const m1 = Keypair.random();
+  const m2 = Keypair.random();
+  const outsider = Keypair.random();
+
+  beforeAll((done) => {
+    server = app.listen(0, () => {
+      const { port } = server.address();
+      baseUrl = `http://127.0.0.1:${port}`;
+      done();
+    });
+  });
+
+  afterAll((done) => {
+    server.close(done);
+  });
+
+  beforeEach(() => {
+    store.clear();
+  });
+
+  test("GET /health returns ok", async () => {
+    const res = await fetch(`${baseUrl}/health`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.status).toBe("ok");
+  });
+
+  test("full HTTP lifecycle: create -> list -> status -> members -> contribute -> payout", async () => {
+    // 1. Create group
+    const createRes = await fetch(`${baseUrl}/api/groups/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        adminSecret: admin.secret(),
+        members: [m1.publicKey(), m2.publicKey()],
+        contributionAmount: 10_000_000,
+        cycleDurationDays: 7,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json();
+    expect(created.id).toBeDefined();
+
+    // 2. List groups
+    const listRes = await fetch(`${baseUrl}/api/groups`);
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json();
+    expect(listBody.groups).toHaveLength(1);
+
+    // 3. Status & members
+    const statusRes = await fetch(`${baseUrl}/api/groups/${created.id}/status`);
+    expect(statusRes.status).toBe(200);
+    const statusBody = await statusRes.json();
+    expect(statusBody.currentCycle).toBe(1);
+    expect(statusBody.allContributed).toBe(false);
+
+    const membersRes = await fetch(`${baseUrl}/api/groups/${created.id}/members`);
+    expect(membersRes.status).toBe(200);
+    const membersBody = await membersRes.json();
+    expect(membersBody.totalMembers).toBe(2);
+
+    // 4. Contribute error cases: 404, 403, 400 wrong amount
+    const notFoundRes = await fetch(`${baseUrl}/api/groups/does-not-exist/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m1.secret(), amount: 10_000_000 }),
+    });
+    expect(notFoundRes.status).toBe(404);
+
+    const outsiderRes = await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: outsider.secret(), amount: 10_000_000 }),
+    });
+    expect(outsiderRes.status).toBe(403);
+
+    const wrongAmountRes = await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m1.secret(), amount: 1_000_000 }),
+    });
+    expect(wrongAmountRes.status).toBe(400);
+
+    // 5. Valid contributions + duplicate 409 check
+    const c1 = await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m1.secret(), amount: 10_000_000 }),
+    });
+    expect(c1.status).toBe(200);
+
+    const dupRes = await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m1.secret(), amount: 10_000_000 }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // Payout before all contributed -> 400
+    const earlyPayout = await fetch(`${baseUrl}/api/groups/${created.id}/payout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(earlyPayout.status).toBe(400);
+
+    // Second member contributes
+    const c2 = await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m2.secret(), amount: 10_000_000 }),
+    });
+    expect(c2.status).toBe(200);
+    const c2Body = await c2.json();
+    expect(c2Body.groupStatus.allContributed).toBe(true);
+
+    // Cycle 1 payout
+    const p1 = await fetch(`${baseUrl}/api/groups/${created.id}/payout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(p1.status).toBe(200);
+    const p1Body = await p1.json();
+    expect(p1Body.success).toBe(true);
+    expect(p1Body.groupStatus.currentCycle).toBe(2);
+
+    // Cycle 2 contributions + payout -> completed
+    await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m1.secret(), amount: 10_000_000 }),
+    });
+    await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m2.secret(), amount: 10_000_000 }),
+    });
+
+    const p2 = await fetch(`${baseUrl}/api/groups/${created.id}/payout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(p2.status).toBe(200);
+    const p2Body = await p2.json();
+    expect(p2Body.groupStatus.status).toBe("completed");
+  });
+});
