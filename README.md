@@ -66,17 +66,19 @@ Known as _Chamas_ in Kenya, _Susus_ in West Africa, and _Tontines_ across the di
 
 ### Backend API
 
-- ✅ Group creation with Stellar multisig treasury provisioning
-- ✅ Contribution submission — builds and signs Stellar payment transactions
-- ✅ All-contributed detection per cycle
-- ✅ RESTful JSON API with proper error codes
+- ✅ Group creation with Stellar multisig treasury provisioning or non-custodial public key
+- ✅ Soroban RPC client (`soroban.js`) for unsigned XDR preparation & submission
+- ✅ Persistent JSON file store (`store.js`) with transaction history
+- ✅ Contribution submission, validation, and all-contributed detection
+- ✅ Cycle payout execution, member management, and status endpoints
+- ✅ RESTful JSON API with proper error codes (`400`, `403`, `404`, `409`)
 
-### Frontend _(in progress)_
+### Frontend
 
-- 🚧 Group dashboard
-- 🚧 Contribution tracking UI
-- 🚧 Cycle progress visualization
-- 🚧 Wallet integration
+- ✅ Group dashboard with live API data and demo fallback
+- ✅ Interactive circle creation and group detail / contribution / payout UI
+- ✅ Cycle progress visualization and transaction history
+- ✅ Freighter wallet integration (+ manual address view mode)
 
 ---
 
@@ -346,14 +348,18 @@ The command prints the contract ID — save it in `backend/.env` as `CONTRACT_ID
 
 Base URL: `http://localhost:3000/api` · All amounts in **stroops** (1 XLM = 10,000,000 stroops)
 
-| Method | Endpoint                 | Status  | Description                      |
-| ------ | ------------------------ | ------- | -------------------------------- |
-| `GET`  | `/health`                | ✅ Live | Server health check              |
-| `POST` | `/groups/create`         | ✅ Live | Create group + multisig treasury |
-| `POST` | `/groups/:id/contribute` | ✅ Live | Submit member contribution       |
-| `GET`  | `/groups/:id/status`     | 🚧 Stub | Get group state                  |
-| `POST` | `/groups/:id/payout`     | 🚧 Stub | Trigger cycle payout             |
-| `GET`  | `/groups/:id/members`    | 🚧 Stub | List group members               |
+| Method | Endpoint                 | Status  | Description                              |
+| ------ | ------------------------ | ------- | ---------------------------------------- |
+| `GET`  | `/health`                | ✅ Live | Server health check                      |
+| `GET`  | `/api/groups`            | ✅ Live | List all groups (optional `?member=`)    |
+| `POST` | `/api/groups/create`     | ✅ Live | Create group (multisig or non-custodial) |
+| `POST` | `/api/groups/prepare`    | ✅ Live | Build unsigned XDR for wallet signing    |
+| `POST` | `/api/groups/submit`     | ✅ Live | Submit wallet-signed XDR transaction     |
+| `POST` | `/api/groups/:id/contribute` | ✅ Live | Submit member contribution           |
+| `GET`  | `/api/groups/:id/status` | ✅ Live | Get full group state & transactions      |
+| `POST` | `/api/groups/:id/payout` | ✅ Live | Trigger cycle payout                     |
+| `GET`  | `/api/groups/:id/members`| ✅ Live | List group members & cycle status        |
+| `POST` | `/api/groups/:id/members`| ✅ Live | Add member before cycle 1 starts         |
 
 Full docs with typed request/response bodies and curl examples: [docs/api.md](docs/api.md)
 
@@ -392,7 +398,7 @@ cd backend && npm test
 cd contracts/rosca && cargo test
 ```
 
-Current: **8 passing tests** across group creation and contribution flows.
+Current: **19 passing backend tests** (5 suites) and **5 passing Soroban contract tests**.
 
 ---
 

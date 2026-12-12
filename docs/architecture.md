@@ -80,10 +80,14 @@ Member {
 | Function                | Auth required | Description                                                      |
 | ----------------------- | ------------- | ---------------------------------------------------------------- |
 | `create_group`          | admin         | Creates a group, shuffles queue, emits `GroupCrtd`               |
-| `contribute`            | member        | Transfers tokens to contract escrow, emits `Contrib` / `AllCtrb` |
+| `contribute`            | member        | Validates exact amount, transfers to escrow, emits `Contrib`/`AllCtrb` |
 | `trigger_payout`        | none          | Pays out pot to next recipient, advances cycle, emits `Payout`   |
+| `pause_group`           | admin         | Pauses an active group, emits `Paused`                           |
+| `unpause_group`         | admin         | Resumes a paused group and resets cycle timer, emits `Unpaused`  |
+| `refund_cycle`          | admin         | Refunds current cycle contributors after deadline passes         |
 | `get_current_recipient` | none          | Read-only: returns front of queue                                |
 | `get_group_status`      | none          | Read-only: returns full `Group` struct                           |
+| `list_group_count`      | none          | Read-only: returns total created groups                          |
 
 ### Recipient queue shuffle
 
@@ -138,9 +142,10 @@ Member 1        Member 2        Member 3        Backend API     Soroban Contract
 
 ## Data Flow
 
-- **Metadata**: Group configurations (members, cycles, contribution tracking) are stored in the backend in-memory store (future: PostgreSQL/MongoDB).
-- **Funds**: All member contributions are held in the Soroban contract as escrow until `trigger_payout` is called.
-- **Logic**: Core payout rules, contribution verification, and cycle progression are enforced by the Soroban contract.
+- **Persistence**: Group configurations, cycle contributions, and transaction history are persisted atomically to a JSON store (`backend/src/store.js`, configurable via `DB_PATH`).
+- **Soroban & Wallet Signing**: The backend (`backend/src/soroban.js`) prepares unsigned XDR transactions for client-side signing via Freighter in the Next.js frontend, and supports direct testnet signing for automated flows.
+- **Funds**: All member contributions are held in the Soroban contract as escrow until `trigger_payout` (or `refund_cycle` after deadline) is called.
+- **Logic**: Core payout rules, exact contribution validation, pause/refund safety, TTL extension, and cycle progression are enforced by the Soroban contract.
 
 ---
 

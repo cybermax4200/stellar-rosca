@@ -27,6 +27,45 @@ curl http://localhost:3000/health
 
 ---
 
+## GET /groups
+
+Lists all ROSCA groups, optionally filtered by a member or admin public key (`?member=G...`).
+
+**Response `200`**
+
+```json
+{
+  "groups": [ ... ]
+}
+```
+
+---
+
+## POST /groups/prepare
+
+Builds an unsigned Stellar/Soroban XDR transaction for client-side signing with Freighter.
+
+**Request body**
+
+`action`: `"create" | "contribute" | "payout"` plus action-specific parameters (`groupId`, `memberPublicKey`, `amount`, `callerPublicKey`, etc.).
+
+**Response `200`**
+
+```json
+{
+  "xdr": "AAAA...",
+  "networkPassphrase": "Test SDF Network ; September 2015"
+}
+```
+
+---
+
+## POST /groups/submit
+
+Submits a wallet-signed XDR transaction to Soroban/Horizon and updates backend state.
+
+---
+
 ## POST /groups/create
 
 Creates a new ROSCA group and provisions a multisig treasury account on Stellar.
@@ -179,9 +218,7 @@ curl -X POST http://localhost:3000/api/groups/a1b2c3d4-.../contribute \
 
 ## GET /groups/:id/status
 
-Returns the current state of a group.
-
-> **Note:** Not yet implemented — returns a stub response.
+Returns the current state of a group, including `currentRecipient`, `contributedThisCycle`, `allContributed`, `nextPayoutDate`, and `transactions`.
 
 **Path params**
 
@@ -189,28 +226,17 @@ Returns the current state of a group.
 | ----- | ------ | ----------- |
 | `id`  | string | Group UUID  |
 
-**Response `200` (stub)**
+**Errors**
 
-```json
-{
-  "message": "not implemented yet",
-  "endpoint": "GET /:id/status"
-}
-```
-
-**curl**
-
-```bash
-curl http://localhost:3000/api/groups/a1b2c3d4-.../status
-```
+| Status | Condition       |
+| ------ | --------------- |
+| `404`  | Group not found |
 
 ---
 
 ## POST /groups/:id/payout
 
-Triggers the payout for the current cycle to the next recipient in the queue.
-
-> **Note:** Not yet implemented — returns a stub response.
+Triggers the payout for the current cycle to the next recipient in the queue once all members have contributed, advances `currentCycle`, and marks the group `"completed"` after the final cycle.
 
 **Path params**
 
@@ -218,28 +244,18 @@ Triggers the payout for the current cycle to the next recipient in the queue.
 | ----- | ------ | ----------- |
 | `id`  | string | Group UUID  |
 
-**Response `200` (stub)**
+**Errors**
 
-```json
-{
-  "message": "not implemented yet",
-  "endpoint": "POST /:id/payout"
-}
-```
-
-**curl**
-
-```bash
-curl -X POST http://localhost:3000/api/groups/a1b2c3d4-.../payout
-```
+| Status | Condition                                   |
+| ------ | ------------------------------------------- |
+| `400`  | Not all members contributed / not active    |
+| `404`  | Group not found                             |
 
 ---
 
 ## GET /groups/:id/members
 
-Lists all members of a group.
-
-> **Note:** Not yet implemented — returns a stub response.
+Lists all members of a group along with `hasContributed`, `hasReceived`, and `isCurrentRecipient` flags.
 
 **Path params**
 
@@ -247,17 +263,8 @@ Lists all members of a group.
 | ----- | ------ | ----------- |
 | `id`  | string | Group UUID  |
 
-**Response `200` (stub)**
+---
 
-```json
-{
-  "message": "not implemented yet",
-  "endpoint": "GET /:id/members"
-}
-```
+## POST /groups/:id/members
 
-**curl**
-
-```bash
-curl http://localhost:3000/api/groups/a1b2c3d4-.../members
-```
+Adds a new member public key (`{ "memberAddress": "G..." }`) to an active group during cycle 1 before any contributions have been made.
