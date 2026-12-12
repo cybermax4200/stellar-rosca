@@ -29,16 +29,17 @@ cd frontend && npm install && cd ..
 # 4. Configure environment variables
 cp .env.example .env
 cp backend/.env.example backend/.env
-# Edit backend/.env and set STELLAR_NETWORK, HORIZON_URL, etc.
+cp frontend/.env.example frontend/.env.local
+# Edit backend/.env and set STELLAR_NETWORK, HORIZON_URL, CONTRACT_ID, etc.
 ```
 
 ## Running locally
 
 ```bash
-# Backend (from /backend)
+# Backend (from /backend) — http://localhost:3000
 npm run dev
 
-# Frontend (from /frontend)
+# Frontend (from /frontend) — http://localhost:3001
 npm run dev
 ```
 
@@ -61,16 +62,16 @@ npm test
 ```bash
 # Build the contract
 cd contracts/rosca
-soroban contract build
+stellar contract build
 
 # Deploy to testnet (requires a funded account)
-soroban contract deploy \
+stellar contract deploy \
   --wasm target/wasm32v1-none/release/rosca.wasm \
   --source <YOUR_SECRET_KEY> \
   --network testnet
 ```
 
-The command prints the deployed contract ID — save it in your `.env` as `ROSCA_CONTRACT_ID`.
+The command prints the deployed contract ID — save it in `backend/.env` as `CONTRACT_ID`.
 
 ## Pull request guidelines
 
