@@ -1,0 +1,226 @@
+const {
+  SorobanRpc,
+  Contract,
+  nativeToScVal,
+  scValToNative,
+  Address,
+  TransactionBuilder,
+  Networks,
+} = require("@stellar/stellar-sdk");
+
+const DEFAULT_SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org";
+const DEFAULT_FEE = "100000";
+
+function getNetworkPassphrase() {
+  return process.env.STELLAR_NETWORK === "mainnet"
+    ? Networks.PUBLIC
+    : Networks.TESTNET;
+}
+
+/**
+ * Returns true when both CONTRACT_ID and SOROBAN_RPC_URL are configured.
+ */
+function isContractConfigured() {
+  return Boolean(process.env.CONTRACT_ID && process.env.SOROBAN_RPC_URL);
+}
+
+/**
+ * Returns a SorobanRpc.Server instance.
+ */
+function getSorobanServer() {
+  const url = process.env.SOROBAN_RPC_URL || DEFAULT_SOROBAN_RPC_URL;
+  return new SorobanRpc.Server(url);
+}
+
+function getContract() {
+  if (!process.env.CONTRACT_ID) {
+    throw new Error("CONTRACT_ID is not configured.");
+  }
+  return new Contract(process.env.CONTRACT_ID);
+}
+
+async function prepareContractCall(callerPublicKey, method, args) {
+  const server = getSorobanServer();
+  const account = await server.getAccount(callerPublicKey);
+  const contract = getContract();
+  const networkPassphrase = getNetworkPassphrase();
+
+  const tx = new TransactionBuilder(account, {
+    fee: DEFAULT_FEE,
+    networkPassphrase,
+  })
+    .addOperation(contract.call(method, ...args))
+    .setTimeout(300)
+    .build();
+
+  const prepared = await server.prepareTransaction(tx);
+  return {
+    xdr: prepared.toXDR(),
+    networkPassphrase,
+  };
+}
+
+/**
+ * Builds and prepares an unsigned Soroban transaction for `create_group`.
+ */
+async function buildCreateGroupTx({
+  adminPublicKey,
+  tokenAddress,
+  members,
+  contributionAmount,
+  cycleDurationDays,
+}) {
+  const args = [
+    new Address(adminPublicKey).toScVal(),
+    new Address(tokenAddress).toScVal(),
+    nativeToScVal(
+      members.map((m) => new Address(m)),
+      { type: "vec" },
+    ),
+    nativeToScVal(BigInt(contributionAmount), { type: "i128" }),
+    nativeToScVal(Number(cycleDurationDays), { type: "u32" }),
+  ];
+
+  return prepareContractCall(adminPublicKey, "create_group", args);
+}
+
+/**
+ * Builds and prepares an unsigned Soroban transaction for `contribute`.
+ */
+async function buildContributeTx({
+  contractGroupId,
+  memberPublicKey,
+  amount,
+}) {
+  const args = [
+    nativeToScVal(Number(contractGroupId), { type: "u32" }),
+    new Address(memberPublicKey).toScVal(),
+    nativeToScVal(BigInt(amount), { type: "i128" }),
+  ];
+
+  return prepareContractCall(memberPublicKey, "contribute", args);
+}
+
+/**
+ * Builds and prepares an unsigned Soroban transaction for `trigger_payout`.
+ */
+async function buildTriggerPayoutTx({ contractGroupId, callerPublicKey }) {
+  const args = [nativeToScVal(Number(contractGroupId), { type: "u32" })];
+  return prepareContractCall(callerPublicKey, "trigger_payout", args);
+}
+
+/**
+ * Submits a signed Soroban XDR transaction and polls until completion.
+ */
+async function submitSignedTx(signedXdr) {
+  const server = getSorobanServer();
+  const networkPassphrase = getNetworkPassphrase();
+  const tx = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+
+  const sendResponse = await server.sendTransaction(tx);
+  if (sendResponse.status === "ERROR") {
+    throw new Error(
+      `Soroban transaction rejected: ${JSON.stringify(sendResponse.errorResult || sendResponse)}`,
+    );
+  }
+
+  const txHash = sendResponse.hash;
+  let attempts = 0;
+  const maxAttempts = 20;
+
+  while (attempts < maxAttempts) {
+    const result = await server.getTransaction(txHash);
+    if (result.status === "SUCCESS") {
+      let returnValue = null;
+      if (result.returnValue) {
+        returnValue = scValToNative(result.returnValue);
+      }
+      return {
+        txHash,
+        status: "SUCCESS",
+        returnValue,
+      };
+    }
+    if (result.status === "FAILED") {
+      throw new Error(`Soroban transaction failed: ${txHash}`);
+    }
+    attempts += 1;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+
+  throw new Error(`Soroban transaction timed out waiting for confirmation: ${txHash}`);
+}
+
+/**
+ * Simulates a read-only call to `get_group_status`.
+ */
+async function readGroupStatusOnChain(contractGroupId, sourcePublicKey) {
+  const server = getSorobanServer();
+  const contract = getContract();
+  const networkPassphrase = getNetworkPassphrase();
+  const account = await server.getAccount(sourcePublicKey);
+
+  const tx = new TransactionBuilder(account, {
+    fee: DEFAULT_FEE,
+    networkPassphrase,
+  })
+    .addOperation(
+      contract.call(
+        "get_group_status",
+        nativeToScVal(Number(contractGroupId), { type: "u32" }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (SorobanRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Soroban simulation error: ${sim.error}`);
+  }
+  return sim.result && sim.result.retval
+    ? scValToNative(sim.result.retval)
+    : null;
+}
+
+/**
+ * Simulates a read-only call to `get_current_recipient`.
+ */
+async function readCurrentRecipientOnChain(contractGroupId, sourcePublicKey) {
+  const server = getSorobanServer();
+  const contract = getContract();
+  const networkPassphrase = getNetworkPassphrase();
+  const account = await server.getAccount(sourcePublicKey);
+
+  const tx = new TransactionBuilder(account, {
+    fee: DEFAULT_FEE,
+    networkPassphrase,
+  })
+    .addOperation(
+      contract.call(
+        "get_current_recipient",
+        nativeToScVal(Number(contractGroupId), { type: "u32" }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (SorobanRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Soroban simulation error: ${sim.error}`);
+  }
+  return sim.result && sim.result.retval
+    ? scValToNative(sim.result.retval)
+    : null;
+}
+
+module.exports = {
+  isContractConfigured,
+  getSorobanServer,
+  getNetworkPassphrase,
+  buildCreateGroupTx,
+  buildContributeTx,
+  buildTriggerPayoutTx,
+  submitSignedTx,
+  readGroupStatusOnChain,
+  readCurrentRecipientOnChain,
+};
