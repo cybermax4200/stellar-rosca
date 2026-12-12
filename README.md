@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![Status](https://img.shields.io/badge/status-In%20Development-yellow?style=for-the-badge)
+![Status](https://img.shields.io/badge/status-Testnet%20Live-brightgreen?style=for-the-badge)
 ![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
 ![Stellar](https://img.shields.io/badge/Stellar-Soroban-7D00FF?style=for-the-badge&logo=stellar)
 ![Rust](https://img.shields.io/badge/Rust-2021-000000?style=for-the-badge&logo=rust)
@@ -224,18 +224,26 @@ stellar-rosca/
 ├── backend/
 │   ├── src/
 │   │   ├── index.js            # Express server entry point
-│   │   ├── group.js            # Group creation + in-memory store
-│   │   ├── contribution.js     # Contribution recording + Stellar tx submission
-│   │   ├── stellar.js          # Horizon client, multisig account helpers
+│   │   ├── group.js            # Group lifecycle, status, and members
+│   │   ├── contribution.js     # Contribution validation + tx submission
+│   │   ├── payout.js           # Cycle payout execution + queue rotation
+│   │   ├── soroban.js          # Soroban RPC client + XDR builders
+│   │   ├── stellar.js          # Horizon client + multisig helpers
+│   │   ├── store.js            # Atomic JSON file store
 │   │   └── routes/
 │   │       └── groups.js       # REST route handlers
 │   ├── tests/
 │   │   ├── group.test.js
-│   │   └── contribution.test.js
+│   │   ├── contribution.test.js
+│   │   ├── payout.test.js
+│   │   ├── routes.test.js
+│   │   └── soroban.test.js
 │   └── package.json
 ├── frontend/
-│   ├── components/             # React components
-│   ├── pages/                  # Next.js pages
+│   ├── components/             # Navbar, GroupCard, CycleProgress
+│   ├── context/                # WalletContext (Freighter + manual mode)
+│   ├── lib/                    # API client + wallet helpers
+│   ├── pages/                  # Home, Dashboard, Create Group, Group Detail
 │   └── styles/
 ├── docs/
 │   ├── architecture.md         # Full system design + security model
@@ -267,12 +275,12 @@ pub fn create_group(
     members: Vec<Address>,
     contribution_amount: i128,
     cycle_duration_days: u32,
-) -> u32                  // returns group_id
+) -> Result<u32, ContractError>
 ```
 
 #### `contribute`
 
-Transfers tokens from a member to the contract escrow and records the contribution.
+Validates exact `contribution_amount`, transfers tokens from a member to the contract escrow, and records the contribution.
 
 ```rust
 pub fn contribute(
@@ -280,7 +288,7 @@ pub fn contribute(
     group_id: u32,
     member: Address,
     amount: i128,
-)
+) -> Result<(), ContractError>
 ```
 
 #### `trigger_payout`
@@ -288,43 +296,64 @@ pub fn contribute(
 Verifies all members have contributed, transfers the full pot to the next recipient, and advances the cycle.
 
 ```rust
-pub fn trigger_payout(env: Env, group_id: u32)
+pub fn trigger_payout(env: Env, group_id: u32) -> Result<(), ContractError>
 ```
 
-#### `get_current_recipient`
+#### `pause_group` / `unpause_group`
 
-Returns the address of the member scheduled to receive the payout this cycle.
+Admin-only circuit breakers to pause an active group or resume a paused group.
 
 ```rust
-pub fn get_current_recipient(env: Env, group_id: u32) -> Address
+pub fn pause_group(env: Env, group_id: u32) -> Result<(), ContractError>
+pub fn unpause_group(env: Env, group_id: u32) -> Result<(), ContractError>
 ```
 
-#### `get_group_status`
+#### `refund_cycle`
 
-Returns the full group state.
+Admin-only safety valve that refunds all current-cycle contributors from escrow once `cycle_duration_days` has elapsed.
 
 ```rust
-pub fn get_group_status(env: Env, group_id: u32) -> Group
+pub fn refund_cycle(env: Env, group_id: u32) -> Result<(), ContractError>
+```
+
+#### `get_current_recipient` / `get_group_status` / `list_group_count`
+
+Read-only queries for the current recipient, full `Group` state, and total group count.
+
+```rust
+pub fn get_current_recipient(env: Env, group_id: u32) -> Result<Address, ContractError>
+pub fn get_group_status(env: Env, group_id: u32) -> Result<Group, ContractError>
+pub fn list_group_count(env: Env) -> u32
 ```
 
 ### Error Codes
 
-| Code                 | Error                                           | Description |
-| -------------------- | ----------------------------------------------- | ----------- |
-| `GroupNotFound`      | Group does not exist in storage                 |
-| `NotAMember`         | Caller is not a member of the group             |
-| `AlreadyContributed` | Member has already contributed this cycle       |
-| `NotAllContributed`  | Payout attempted before all members contributed |
-| `GroupCompleted`     | All cycles have finished                        |
+| Code | Variant                  | Description                                      |
+| ---- | ------------------------ | ------------------------------------------------ |
+| `1`  | `GroupNotFound`          | Group does not exist in storage                  |
+| `2`  | `NotAMember`             | Caller is not a member of the group              |
+| `3`  | `AlreadyContributed`     | Member has already contributed this cycle        |
+| `4`  | `NotAllContributed`      | Payout attempted before all members contributed  |
+| `5`  | `GroupCompleted`         | All cycles have finished                         |
+| `6`  | `InvalidAmount`          | Amount is `<= 0` or does not match group amount  |
+| `7`  | `InvalidMembers`         | Fewer than 2 members provided                    |
+| `8`  | `DuplicateMember`        | Duplicate member address in group                |
+| `9`  | `InvalidCycleDuration`   | Cycle duration must be greater than `0` days     |
+| `10` | `GroupPaused`            | Operation blocked while group is paused          |
+| `11` | `CycleDeadlineNotPassed` | Refund attempted before cycle deadline elapsed   |
+| `12` | `NotPaused`              | Unpause attempted on a group that is not paused  |
 
 ### Events
 
-| Topic                   | Data                         | Emitted when            |
-| ----------------------- | ---------------------------- | ----------------------- |
-| `(GroupCrtd, group_id)` | `(admin, group_id)`          | Group created           |
-| `(Contrib, group_id)`   | `(member, cycle, amount)`    | Member contributes      |
-| `(AllCtrb, group_id)`   | `(group_id, cycle)`          | All members contributed |
-| `(Payout, group_id)`    | `(recipient, cycle, amount)` | Payout sent             |
+| Topic                     | Data                         | Emitted when            |
+| ------------------------- | ---------------------------- | ----------------------- |
+| `(GroupCrtd, group_id)`   | `(admin, group_id)`          | Group created           |
+| `(Contrib, group_id)`     | `(member, cycle, amount)`    | Member contributes      |
+| `(AllCtrb, group_id)`     | `(group_id, cycle)`          | All members contributed |
+| `(Payout, group_id)`      | `(recipient, cycle, amount)` | Payout sent             |
+| `(Paused, group_id)`      | `group_id`                   | Group paused            |
+| `(Unpaused, group_id)`    | `group_id`                   | Group unpaused          |
+| `(Refunded, group_id)`    | `(group_id, cycle)`          | Cycle refunded          |
 
 ### Build and Deploy
 
@@ -404,6 +433,15 @@ Current: **19 passing backend tests** (5 suites) and **5 passing Soroban contrac
 
 ## 🚢 Deployment
 
+### Live Testnet Deployment
+
+| Property    | Value |
+| ----------- | ----- |
+| Network     | Stellar Testnet |
+| Contract ID | `CAYMILJVBSRQF7MACKH2NB77WLGHU6CAZRJLHCTQNM2COUW6AN25DBJK` |
+| Explorer    | [Stellar Expert](https://stellar.expert/explorer/testnet/contract/CAYMILJVBSRQF7MACKH2NB77WLGHU6CAZRJLHCTQNM2COUW6AN25DBJK) |
+| Stellar Lab | [Open in Stellar Lab](https://lab.stellar.org/r/testnet/contract/CAYMILJVBSRQF7MACKH2NB77WLGHU6CAZRJLHCTQNM2COUW6AN25DBJK) |
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full deploy walkthrough. Quick reference:
 
 ```bash
@@ -458,16 +496,16 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for full setup
 - [x] Contribution endpoint with Stellar tx submission
 - [x] Jest test suite with mocked SDK
 
-### Phase 3 — Frontend Dashboard _(in progress)_
+### Phase 3 — Frontend Dashboard ✅
 
-- [ ] Group management UI
-- [ ] Contribution tracking and cycle progress
-- [ ] Wallet integration
+- [x] Group management UI
+- [x] Contribution tracking and cycle progress
+- [x] Wallet integration (Freighter + manual view mode)
 
 ### Phase 4 — Persistence
 
-- [ ] Replace in-memory store with PostgreSQL or MongoDB
-- [ ] Transaction history and audit log
+- [ ] Replace file-backed JSON store with PostgreSQL or MongoDB
+- [x] Transaction history and audit log
 
 ### Phase 5 — Mainnet
 
@@ -489,7 +527,7 @@ To run a group today you interact via the API or frontend. No Rust or Solidity k
 Stellar testnet for development. Mainnet deployment is planned for Phase 5 after a security audit.
 
 **What happens if a member doesn't contribute?**
-The contract blocks the payout until all members have contributed. A deadline + slash mechanism is planned for Phase 4.
+The contract blocks `trigger_payout` until all members have contributed. Once `cycle_duration_days` has elapsed, the admin can call `refund_cycle` to return all current-cycle contributions from escrow back to the members who paid.
 
 **Why is the recipient queue not truly random?**
 True randomness isn't available on-chain — every validator must reproduce the same result. The queue is shuffled using a deterministic LCG seeded from the ledger timestamp. A production deployment will use a verifiable randomness oracle.
