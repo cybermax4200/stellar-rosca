@@ -1,26 +1,35 @@
-// TODO: Replace hardcoded values with real props once backend integration is wired up.
-// Props: currentCycle, totalCycles, nextPayoutDate
-
 export default function CycleProgress({
-  currentCycle = 2,
-  totalCycles = 5,
-  nextPayoutDate = '2026-05-15',
+  currentCycle = 1,
+  totalCycles = 1,
+  nextPayoutDate = null,
+  status = 'active',
 }) {
-  const progress = (currentCycle / totalCycles) * 100
+  const safeTotal = Math.max(totalCycles, 1);
+  const completedCycles =
+    status === 'completed' ? safeTotal : Math.max(currentCycle - 1, 0);
+  const progress = Math.min((completedCycles / safeTotal) * 100, 100);
 
   return (
     <div className="bg-white rounded-xl shadow-sm p-6 border border-gray-100">
       <div className="flex items-center justify-between mb-2 text-sm">
-        <span className="text-gray-600">Cycle {currentCycle} of {totalCycles}</span>
-        <span className="text-gray-400">{Math.round(progress)}%</span>
+        <span className="font-medium text-gray-700">
+          {status === 'completed'
+            ? `All ${safeTotal} cycles completed`
+            : `Cycle ${Math.min(currentCycle, safeTotal)} of ${safeTotal}`}
+        </span>
+        <span className="text-gray-500 font-medium">{Math.round(progress)}%</span>
       </div>
-      <div className="w-full bg-gray-200 rounded-full h-2 mb-4">
+      <div className="w-full bg-gray-200 rounded-full h-2.5 mb-3">
         <div
-          className="bg-indigo-600 h-2 rounded-full transition-all"
+          className="bg-indigo-600 h-2.5 rounded-full transition-all"
           style={{ width: `${progress}%` }}
         />
       </div>
-      <p className="text-xs text-gray-400">Next payout: {nextPayoutDate}</p>
+      {nextPayoutDate && status !== 'completed' && (
+        <p className="text-xs text-gray-500">
+          Target cycle deadline: <span className="font-medium">{nextPayoutDate}</span>
+        </p>
+      )}
     </div>
-  )
+  );
 }
