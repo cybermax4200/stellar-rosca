@@ -1,91 +1,307 @@
 const crypto = require("crypto");
-const { Keypair } = require("@stellar/stellar-sdk");
+const { Keypair, StrKey } = require("@stellar/stellar-sdk");
 const { createMultisigAccount } = require("./stellar");
+const soroban = require("./soroban");
+const store = require("./store");
 
-// In-memory store for groups
-// TODO: Replace with a persistent database (PostgreSQL/MongoDB) in a later phase.
-const groups = new Map();
+function validateGroupInputs(memberPublicKeys, contributionAmount, cycleDays) {
+  if (!Array.isArray(memberPublicKeys) || memberPublicKeys.length < 2) {
+    throw new Error("A group must have at least 2 members.");
+  }
+  for (const key of memberPublicKeys) {
+    if (typeof key !== "string" || !StrKey.isValidEd25519PublicKey(key)) {
+      throw new Error(`Invalid Stellar public key: ${key}`);
+    }
+  }
+  const uniqueMembers = new Set(memberPublicKeys);
+  if (uniqueMembers.size !== memberPublicKeys.length) {
+    throw new Error("Duplicate member public keys are not allowed.");
+  }
+  if (typeof contributionAmount !== "number" || contributionAmount <= 0) {
+    throw new Error("Contribution amount must be greater than zero.");
+  }
+  if (typeof cycleDays !== "number" || cycleDays <= 0) {
+    throw new Error("Cycle duration must be greater than zero.");
+  }
+}
+
+function shuffleQueue(memberPublicKeys) {
+  const copy = [...memberPublicKeys];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function buildGroupRecord({
+  adminPublicKey,
+  memberPublicKeys,
+  contributionAmount,
+  cycleDays,
+  groupAccountPublicKey = null,
+  contractGroupId = null,
+  name = null,
+}) {
+  const now = Date.now();
+  return {
+    id: crypto.randomUUID(),
+    name: name || null,
+    admin: adminPublicKey,
+    members: [...memberPublicKeys],
+    contributionAmount,
+    cycleDurationDays: cycleDays,
+    currentCycle: 1,
+    totalCycles: memberPublicKeys.length,
+    recipientQueue: shuffleQueue(memberPublicKeys),
+    groupAccountPublicKey,
+    contractGroupId,
+    contributions: {},
+    receivedMembers: [],
+    transactions: [],
+    cycleStartedAt: now,
+    createdAt: now,
+    status: "active",
+  };
+}
 
 /**
- * Creates a new ROSCA group on the Stellar network.
- *
- * @param {string} adminSecret - Secret key of the administrator.
- * @param {string[]} memberPublicKeys - Array of member public keys.
- * @param {number} contributionAmount - Amount each member contributes (in stroops/XLM).
- * @param {number} cycleDays - Duration of each cycle in days.
- * @returns {Promise<Object>} The created group object.
+ * Creates a new ROSCA group using an admin secret key (direct mode).
  */
 async function createGroup(
   adminSecret,
   memberPublicKeys,
   contributionAmount,
   cycleDays,
+  options = {},
 ) {
-  // Validation
-  if (!memberPublicKeys || memberPublicKeys.length < 2) {
-    throw new Error("A group must have at least 2 members.");
-  }
-  if (contributionAmount <= 0) {
-    throw new Error("Contribution amount must be greater than zero.");
-  }
+  validateGroupInputs(memberPublicKeys, contributionAmount, cycleDays);
 
   const adminKeypair = Keypair.fromSecret(adminSecret);
   const adminPublicKey = adminKeypair.publicKey();
 
-  // Create the multisig treasury account on Stellar
-  // Threshold is set to the number of members (or a majority, here we use majority + 1 if needed,
-  // but for simplicity in this stage, we can set it to a fixed value or based on members.
-  // Let's use 1 for low (contributions) and a threshold for payouts.
-  const threshold = Math.ceil(memberPublicKeys.length / 2) + 1;
-  const { groupAccountPublicKey, groupAccountSecretKey } =
-    await createMultisigAccount(adminKeypair, memberPublicKeys, threshold);
+  // Simple majority threshold so one offline member cannot permanently freeze funds
+  const threshold = Math.floor(memberPublicKeys.length / 2) + 1;
+  const { groupAccountPublicKey } = await createMultisigAccount(
+    adminKeypair,
+    memberPublicKeys,
+    threshold,
+  );
 
-  // Shuffle member list for recipient queue
-  const recipientQueue = [...memberPublicKeys].sort(() => Math.random() - 0.5);
-
-  const group = {
-    id: crypto.randomUUID(),
-    admin: adminPublicKey,
-    members: memberPublicKeys,
+  const group = buildGroupRecord({
+    adminPublicKey,
+    memberPublicKeys,
     contributionAmount,
-    cycleDurationDays: cycleDays,
-    currentCycle: 1,
-    recipientQueue,
+    cycleDays,
     groupAccountPublicKey,
-    createdAt: Date.now(),
-    status: "active",
-  };
+    contractGroupId: options.contractGroupId || null,
+    name: options.name || null,
+  });
 
-  groups.set(group.id, group);
-
+  store.saveGroup(group);
   return group;
 }
 
 /**
- * Retrieves the status of a specific ROSCA group.
- *
- * @param {string} groupId - The ID of the group.
- * @throws {Error} Not implemented yet.
+ * Creates a ROSCA group record in non-custodial mode (adminPublicKey only, no secret).
  */
-async function getGroupStatus(groupId) {
-  throw new Error("not implemented yet");
+async function createGroupRecord({
+  adminPublicKey,
+  members,
+  contributionAmount,
+  cycleDurationDays,
+  contractGroupId = null,
+  groupAccountPublicKey = null,
+  name = null,
+}) {
+  if (!adminPublicKey || !StrKey.isValidEd25519PublicKey(adminPublicKey)) {
+    throw new Error("Invalid adminPublicKey.");
+  }
+  validateGroupInputs(members, contributionAmount, cycleDurationDays);
+
+  const group = buildGroupRecord({
+    adminPublicKey,
+    memberPublicKeys: members,
+    contributionAmount,
+    cycleDays: cycleDurationDays,
+    groupAccountPublicKey,
+    contractGroupId,
+    name,
+  });
+
+  store.saveGroup(group);
+  return group;
 }
 
 /**
- * Adds a member to an existing ROSCA group.
- *
- * @param {string} groupId - The ID of the group.
- * @param {string} memberAddress - Public key of the member to add.
- * @throws {Error} Not implemented yet.
+ * Prepares an unsigned Soroban transaction XDR for creating a group on-chain.
+ */
+async function prepareCreateGroup({
+  adminPublicKey,
+  tokenAddress,
+  members,
+  contributionAmount,
+  cycleDurationDays,
+}) {
+  if (!adminPublicKey || !StrKey.isValidEd25519PublicKey(adminPublicKey)) {
+    throw new Error("Invalid adminPublicKey.");
+  }
+  validateGroupInputs(members, contributionAmount, cycleDurationDays);
+
+  if (!soroban.isContractConfigured()) {
+    throw new Error("Soroban contract is not configured (missing CONTRACT_ID or SOROBAN_RPC_URL).");
+  }
+
+  return soroban.buildCreateGroupTx({
+    adminPublicKey,
+    tokenAddress: tokenAddress || process.env.NATIVE_TOKEN_CONTRACT_ID || process.env.CONTRACT_ID,
+    members,
+    contributionAmount,
+    cycleDurationDays,
+  });
+}
+
+/**
+ * Lists all groups, optionally filtered by member or admin address.
+ */
+function listGroups(memberAddress) {
+  if (memberAddress) {
+    return store.listGroups(
+      (g) => g.members.includes(memberAddress) || g.admin === memberAddress,
+    );
+  }
+  return store.listGroups();
+}
+
+/**
+ * Retrieves the full status of a specific ROSCA group.
+ */
+async function getGroupStatus(groupId) {
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+
+  const cycleContributions = Array.isArray(group.contributions?.[group.currentCycle])
+    ? group.contributions[group.currentCycle]
+    : [];
+
+  const allContributed =
+    group.members.length > 0 &&
+    group.members.every((m) => cycleContributions.includes(m));
+
+  const nextPayoutMs =
+    (group.cycleStartedAt || group.createdAt) +
+    group.cycleDurationDays * 86_400_000;
+
+  let onChainStatus = null;
+  if (group.contractGroupId && soroban.isContractConfigured()) {
+    try {
+      onChainStatus = await soroban.readGroupStatusOnChain(
+        group.contractGroupId,
+        group.admin,
+      );
+    } catch {
+      // Fallback to local state if RPC simulation is unavailable
+    }
+  }
+
+  return {
+    id: group.id,
+    name: group.name || null,
+    admin: group.admin,
+    members: group.members,
+    contributionAmount: group.contributionAmount,
+    cycleDurationDays: group.cycleDurationDays,
+    currentCycle: group.currentCycle,
+    totalCycles: group.totalCycles || group.members.length,
+    status: group.status,
+    recipientQueue: group.recipientQueue,
+    currentRecipient: group.recipientQueue[0] || null,
+    contributedThisCycle: [...cycleContributions],
+    allContributed,
+    receivedMembers: Array.isArray(group.receivedMembers)
+      ? [...group.receivedMembers]
+      : [],
+    nextPayoutDate: new Date(nextPayoutMs).toISOString().split("T")[0],
+    groupAccountPublicKey: group.groupAccountPublicKey || null,
+    contractGroupId: group.contractGroupId || null,
+    transactions: Array.isArray(group.transactions) ? [...group.transactions] : [],
+    createdAt: group.createdAt,
+    ...(onChainStatus ? { onChainStatus } : {}),
+  };
+}
+
+/**
+ * Lists all members of a group along with their cycle contribution and payout state.
+ */
+async function getGroupMembers(groupId) {
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+
+  const cycleContributions = Array.isArray(group.contributions?.[group.currentCycle])
+    ? group.contributions[group.currentCycle]
+    : [];
+  const received = Array.isArray(group.receivedMembers)
+    ? group.receivedMembers
+    : [];
+  const currentRecipient = group.recipientQueue[0] || null;
+
+  return {
+    groupId: group.id,
+    currentCycle: group.currentCycle,
+    totalMembers: group.members.length,
+    members: group.members.map((address) => ({
+      address,
+      hasContributed: cycleContributions.includes(address),
+      hasReceived: received.includes(address),
+      isCurrentRecipient: address === currentRecipient,
+    })),
+  };
+}
+
+/**
+ * Adds a member to an existing ROSCA group before cycle 1 contributions begin.
  */
 async function addMember(groupId, memberAddress) {
-  throw new Error("not implemented yet");
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+  if (group.status !== "active") {
+    throw new Error("Cannot add members to a non-active group.");
+  }
+  if (group.currentCycle !== 1) {
+    throw new Error("Members can only be added during cycle 1 before contributions begin.");
+  }
+  const cycle1Contribs = group.contributions?.[1];
+  if (Array.isArray(cycle1Contribs) && cycle1Contribs.length > 0) {
+    throw new Error("Cannot add members after contributions have started.");
+  }
+  if (!memberAddress || !StrKey.isValidEd25519PublicKey(memberAddress)) {
+    throw new Error(`Invalid Stellar public key: ${memberAddress}`);
+  }
+  if (group.members.includes(memberAddress)) {
+    throw new Error(`Member ${memberAddress} is already in the group.`);
+  }
+
+  group.members.push(memberAddress);
+  group.recipientQueue.push(memberAddress);
+  group.totalCycles = group.members.length;
+  store.saveGroup(group);
+
+  return group;
 }
 
 module.exports = {
   createGroup,
+  createGroupRecord,
+  prepareCreateGroup,
+  listGroups,
   getGroupStatus,
+  getGroupMembers,
   addMember,
-  // Exported for use by contribution.js and tests; not part of the public HTTP API.
-  _groups: groups,
+  store,
 };

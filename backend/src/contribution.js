@@ -1,47 +1,86 @@
 const {
-  Horizon,
   Keypair,
   TransactionBuilder,
-  Networks,
   Asset,
   Operation,
   Memo,
+  StrKey,
 } = require("@stellar/stellar-sdk");
-const { initStellarServer } = require("./stellar");
+const {
+  initStellarServer,
+  getNetworkPassphrase,
+  buildPaymentXdr,
+  submitHorizonSignedXdr,
+} = require("./stellar");
+const soroban = require("./soroban");
+const store = require("./store");
 
-// Re-use the in-memory store from group.js
-// We import the map indirectly via the module so tests can mock it cleanly.
-const groupModule = require("./group");
+function validateContributionPreconditions(group, memberPublicKey, amountInStroops) {
+  if (!group) {
+    throw new Error("Group not found");
+  }
+  if (group.status !== "active") {
+    throw new Error(`Group is not active (status: ${group.status})`);
+  }
+  if (!group.members.includes(memberPublicKey)) {
+    throw new Error(`Member ${memberPublicKey} is not part of group ${group.id}`);
+  }
+  if (amountInStroops !== group.contributionAmount) {
+    throw new Error(
+      `Contribution amount must equal group contributionAmount (${group.contributionAmount} stroops)`,
+    );
+  }
 
-/**
- * Returns the in-memory groups Map from the group module.
- * Extracted as a helper so tests can inject their own store via jest.mock.
- *
- * @returns {Map} The groups store.
- */
-function getGroupsStore() {
-  return groupModule._groups;
+  const cycleContributions = Array.isArray(group.contributions?.[group.currentCycle])
+    ? group.contributions[group.currentCycle]
+    : [];
+
+  if (cycleContributions.includes(memberPublicKey)) {
+    throw new Error(
+      `Member ${memberPublicKey} has already contributed this cycle`,
+    );
+  }
+}
+
+function finalizeContributionState(group, memberPublicKey, amountInStroops, txHash) {
+  if (!group.contributions) {
+    group.contributions = {};
+  }
+  if (!Array.isArray(group.contributions[group.currentCycle])) {
+    group.contributions[group.currentCycle] = [];
+  }
+
+  const cycleContributions = group.contributions[group.currentCycle];
+  if (!cycleContributions.includes(memberPublicKey)) {
+    cycleContributions.push(memberPublicKey);
+  }
+
+  store.saveGroup(group);
+  store.recordTransaction(group.id, {
+    type: "contribution",
+    cycle: group.currentCycle,
+    member: memberPublicKey,
+    amount: amountInStroops,
+    txHash,
+  });
+
+  const groupStatus = {
+    id: group.id,
+    currentCycle: group.currentCycle,
+    status: group.status,
+    allContributed: checkAllContributed(group.id),
+    contributedThisCycle: [...cycleContributions],
+    totalMembers: group.members.length,
+  };
+
+  return { txHash, groupStatus };
 }
 
 /**
- * Records a contribution from a member to a ROSCA group.
- *
- * Builds and submits a native XLM payment from the member's account to the
- * group treasury account on the Stellar network, then updates the in-memory
- * group state to reflect the contribution.
- *
- * @param {string} groupId        - The UUID of the group.
- * @param {string} memberSecret   - The secret key of the contributing member.
- * @param {number} amountInStroops - The contribution amount in stroops (1 XLM = 10_000_000 stroops).
- * @returns {Promise<{ txHash: string, groupStatus: Object }>}
- *   An object containing the Stellar transaction hash and the updated group state.
- * @throws {Error} If the group is not found, the member does not belong to the group,
- *   or the Stellar transaction fails.
+ * Records a contribution from a member using their secret key (direct signing mode).
  */
 async function recordContribution(groupId, memberSecret, amountInStroops) {
-  const groups = getGroupsStore();
-  const group = groups.get(groupId);
-
+  const group = store.getGroup(groupId);
   if (!group) {
     throw new Error(`Group not found: ${groupId}`);
   }
@@ -49,39 +88,11 @@ async function recordContribution(groupId, memberSecret, amountInStroops) {
   const memberKeypair = Keypair.fromSecret(memberSecret);
   const memberPublicKey = memberKeypair.publicKey();
 
-  // Verify the member belongs to this group
-  if (!group.members.includes(memberPublicKey)) {
-    throw new Error(
-      `Member ${memberPublicKey} is not part of group ${groupId}`,
-    );
-  }
+  validateContributionPreconditions(group, memberPublicKey, amountInStroops);
 
-  // Initialise contribution tracking map if it doesn't exist yet
-  if (!group.contributions) {
-    group.contributions = {};
-  }
-  if (!group.contributions[group.currentCycle]) {
-    group.contributions[group.currentCycle] = new Set();
-  }
-
-  const cycleContributions = group.contributions[group.currentCycle];
-
-  if (cycleContributions.has(memberPublicKey)) {
-    throw new Error(
-      `Member ${memberPublicKey} has already contributed this cycle`,
-    );
-  }
-
-  // Convert stroops to XLM string for the Stellar SDK (e.g. 10_000_000 → "1.0000000")
   const xlmAmount = (amountInStroops / 10_000_000).toFixed(7);
-
-  // Build and submit the payment transaction
   const server = initStellarServer();
-  const networkPassphrase =
-    process.env.STELLAR_NETWORK === "mainnet"
-      ? Networks.PUBLIC
-      : Networks.TESTNET;
-
+  const networkPassphrase = getNetworkPassphrase();
   const sourceAccount = await server.loadAccount(memberPublicKey);
 
   const tx = new TransactionBuilder(sourceAccount, {
@@ -102,44 +113,109 @@ async function recordContribution(groupId, memberSecret, amountInStroops) {
   tx.sign(memberKeypair);
 
   const result = await server.submitTransaction(tx);
-  const txHash = result.hash;
-
-  // Update in-memory state
-  cycleContributions.add(memberPublicKey);
-
-  const groupStatus = {
-    id: group.id,
-    currentCycle: group.currentCycle,
-    status: group.status,
-    allContributed: checkAllContributed(groupId),
-    contributedThisCycle: [...cycleContributions],
-    totalMembers: group.members.length,
-  };
-
-  return { txHash, groupStatus };
+  return finalizeContributionState(
+    group,
+    memberPublicKey,
+    amountInStroops,
+    result.hash,
+  );
 }
 
 /**
- * Checks whether all members of a group have contributed in the current cycle.
- *
- * @param {string} groupId - The UUID of the group.
- * @returns {boolean} `true` if every member has contributed this cycle, `false` otherwise.
- * @throws {Error} If the group is not found.
+ * Prepares an unsigned XDR transaction for a member contribution (Freighter flow).
  */
-function checkAllContributed(groupId) {
-  const groups = getGroupsStore();
-  const group = groups.get(groupId);
+async function prepareContribution(groupId, memberPublicKey, amountInStroops) {
+  if (!memberPublicKey || !StrKey.isValidEd25519PublicKey(memberPublicKey)) {
+    throw new Error("Invalid memberPublicKey.");
+  }
 
+  const group = store.getGroup(groupId);
   if (!group) {
     throw new Error(`Group not found: ${groupId}`);
   }
 
-  if (!group.contributions || !group.contributions[group.currentCycle]) {
+  validateContributionPreconditions(group, memberPublicKey, amountInStroops);
+
+  if (group.contractGroupId && soroban.isContractConfigured()) {
+    return soroban.buildContributeTx({
+      contractGroupId: group.contractGroupId,
+      memberPublicKey,
+      amount: amountInStroops,
+    });
+  }
+
+  if (!group.groupAccountPublicKey) {
+    throw new Error("Group has no treasury account or contract ID configured.");
+  }
+
+  return buildPaymentXdr({
+    sourcePublicKey: memberPublicKey,
+    destinationPublicKey: group.groupAccountPublicKey,
+    amountInStroops,
+    memo: `r:${groupId.slice(0, 8)}:c${group.currentCycle}`,
+  });
+}
+
+/**
+ * Submits a wallet-signed contribution XDR and updates group state.
+ */
+async function confirmContribution(
+  groupId,
+  memberPublicKey,
+  amountInStroops,
+  signedXdr,
+) {
+  if (!memberPublicKey || !StrKey.isValidEd25519PublicKey(memberPublicKey)) {
+    throw new Error("Invalid memberPublicKey.");
+  }
+  if (!signedXdr) {
+    throw new Error("signedXdr is required.");
+  }
+
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+
+  validateContributionPreconditions(group, memberPublicKey, amountInStroops);
+
+  let txHash;
+  if (group.contractGroupId && soroban.isContractConfigured()) {
+    const res = await soroban.submitSignedTx(signedXdr);
+    txHash = res.txHash;
+  } else {
+    const res = await submitHorizonSignedXdr(signedXdr);
+    txHash = res.txHash;
+  }
+
+  return finalizeContributionState(
+    group,
+    memberPublicKey,
+    amountInStroops,
+    txHash,
+  );
+}
+
+/**
+ * Checks whether all members of a group have contributed in the current cycle.
+ */
+function checkAllContributed(groupId) {
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+
+  const cycleContributions = group.contributions?.[group.currentCycle];
+  if (!Array.isArray(cycleContributions)) {
     return false;
   }
 
-  const cycleContributions = group.contributions[group.currentCycle];
-  return group.members.every((member) => cycleContributions.has(member));
+  return group.members.every((member) => cycleContributions.includes(member));
 }
 
-module.exports = { recordContribution, checkAllContributed };
+module.exports = {
+  recordContribution,
+  prepareContribution,
+  confirmContribution,
+  checkAllContributed,
+};

@@ -1,23 +1,83 @@
 const express = require("express");
 const router = express.Router();
-const { createGroup } = require("../group");
-const { recordContribution } = require("../contribution");
+const {
+  createGroup,
+  createGroupRecord,
+  prepareCreateGroup,
+  listGroups,
+  getGroupStatus,
+  getGroupMembers,
+  addMember,
+} = require("../group");
+const {
+  recordContribution,
+  prepareContribution,
+  confirmContribution,
+} = require("../contribution");
+const { triggerPayout, preparePayout } = require("../payout");
+const soroban = require("../soroban");
+
+function mapErrorStatus(err) {
+  const msg = (err && err.message) || "";
+  const lower = msg.toLowerCase();
+  if (lower.includes("not found")) return 404;
+  if (lower.includes("not part of")) return 403;
+  if (lower.includes("already contributed")) return 409;
+  if (
+    lower.includes("must equal") ||
+    lower.includes("must be") ||
+    lower.includes("at least 2") ||
+    lower.includes("invalid") ||
+    lower.includes("duplicate") ||
+    lower.includes("not active") ||
+    lower.includes("not all members") ||
+    lower.includes("cannot add") ||
+    lower.includes("already in the group") ||
+    lower.includes("required")
+  ) {
+    return 400;
+  }
+  return 500;
+}
+
+/**
+ * GET /
+ * Lists all groups, optionally filtered by ?member=G...
+ */
+router.get("/", (req, res) => {
+  try {
+    const groups = listGroups(req.query.member);
+    res.json({ groups });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 /**
  * POST /create
- * Creates a new ROSCA group and its Stellar treasury account.
- *
- * Body: { adminSecret, members, contributionAmount, cycleDurationDays }
+ * Creates a new ROSCA group (supports either adminSecret or non-custodial adminPublicKey).
  */
 router.post("/create", async (req, res) => {
-  const { adminSecret, members, contributionAmount, cycleDurationDays } =
-    req.body;
+  const {
+    adminSecret,
+    adminPublicKey,
+    members,
+    contributionAmount,
+    cycleDurationDays,
+    contractGroupId,
+    groupAccountPublicKey,
+    name,
+  } = req.body;
 
-  // Basic validation
-  if (!adminSecret || !members || !contributionAmount || !cycleDurationDays) {
+  if (
+    (!adminSecret && !adminPublicKey) ||
+    !members ||
+    contributionAmount === undefined ||
+    cycleDurationDays === undefined
+  ) {
     return res.status(400).json({
       error:
-        "Missing required fields: adminSecret, members, contributionAmount, and cycleDurationDays are all required.",
+        "Missing required fields: (adminSecret or adminPublicKey), members, contributionAmount, and cycleDurationDays are required.",
     });
   }
 
@@ -28,16 +88,30 @@ router.post("/create", async (req, res) => {
   }
 
   try {
-    const group = await createGroup(
-      adminSecret,
-      members,
-      contributionAmount,
-      cycleDurationDays,
-    );
+    let group;
+    if (adminSecret) {
+      group = await createGroup(
+        adminSecret,
+        members,
+        contributionAmount,
+        cycleDurationDays,
+        { contractGroupId, name },
+      );
+    } else {
+      group = await createGroupRecord({
+        adminPublicKey,
+        members,
+        contributionAmount,
+        cycleDurationDays,
+        contractGroupId,
+        groupAccountPublicKey,
+        name,
+      });
+    }
     res.status(201).json(group);
   } catch (error) {
-    console.error("Group creation failed:", error);
-    res.status(500).json({
+    const status = mapErrorStatus(error);
+    res.status(status).json({
       error: "Failed to create group",
       details: error.message,
     });
@@ -45,19 +119,100 @@ router.post("/create", async (req, res) => {
 });
 
 /**
+ * POST /prepare
+ * Builds an unsigned XDR transaction for client-side wallet signing (Freighter).
+ */
+router.post("/prepare", async (req, res) => {
+  const { action, groupId, ...params } = req.body;
+
+  if (!action) {
+    return res.status(400).json({ error: "action is required (create | contribute | payout)." });
+  }
+
+  try {
+    if (action === "create") {
+      const prepared = await prepareCreateGroup(params);
+      return res.json(prepared);
+    }
+    if (action === "contribute") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const prepared = await prepareContribution(
+        groupId,
+        params.memberPublicKey,
+        params.amount,
+      );
+      return res.json(prepared);
+    }
+    if (action === "payout") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const prepared = await preparePayout(groupId, params.callerPublicKey);
+      return res.json(prepared);
+    }
+    return res.status(400).json({ error: `Unsupported action: ${action}` });
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /submit
+ * Submits a client-signed XDR transaction and updates backend state.
+ */
+router.post("/submit", async (req, res) => {
+  const { action, signedXdr, groupId, memberPublicKey, amount } = req.body;
+
+  if (!action || !signedXdr) {
+    return res.status(400).json({ error: "action and signedXdr are required." });
+  }
+
+  try {
+    if (action === "create") {
+      const result = await soroban.submitSignedTx(signedXdr);
+      const contractGroupId =
+        typeof result.returnValue === "number" || typeof result.returnValue === "bigint"
+          ? Number(result.returnValue)
+          : null;
+      const group = await createGroupRecord({
+        adminPublicKey: req.body.adminPublicKey,
+        members: req.body.members,
+        contributionAmount: req.body.contributionAmount,
+        cycleDurationDays: req.body.cycleDurationDays,
+        contractGroupId,
+        name: req.body.name,
+      });
+      return res.status(201).json({ txHash: result.txHash, group });
+    }
+    if (action === "contribute") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const result = await confirmContribution(
+        groupId,
+        memberPublicKey,
+        amount,
+        signedXdr,
+      );
+      return res.json({ success: true, ...result });
+    }
+    if (action === "payout") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const result = await triggerPayout(groupId, { signedXdr });
+      return res.json(result);
+    }
+    return res.status(400).json({ error: `Unsupported action: ${action}` });
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+/**
  * POST /:id/contribute
- * Records a member contribution for the current cycle.
- *
- * Body: { memberSecret, amount }
- *   memberSecret {string} - Secret key of the contributing member.
- *   amount       {number} - Contribution amount in stroops.
+ * Records a member contribution (direct memberSecret OR signedXdr + memberPublicKey).
  */
 router.post("/:id/contribute", async (req, res) => {
-  const { memberSecret, amount } = req.body;
+  const { memberSecret, memberPublicKey, signedXdr, amount } = req.body;
 
-  if (!memberSecret || !amount) {
+  if ((!memberSecret && !memberPublicKey) || amount === undefined) {
     return res.status(400).json({
-      error: "Missing required fields: memberSecret and amount are required.",
+      error: "Missing required fields: (memberSecret or memberPublicKey) and amount are required.",
     });
   }
 
@@ -68,45 +223,73 @@ router.post("/:id/contribute", async (req, res) => {
   }
 
   try {
-    const { txHash, groupStatus } = await recordContribution(
-      req.params.id,
-      memberSecret,
-      amount,
-    );
-    res.json({ success: true, txHash, groupStatus });
+    let result;
+    if (memberSecret) {
+      result = await recordContribution(req.params.id, memberSecret, amount);
+    } else {
+      result = await confirmContribution(
+        req.params.id,
+        memberPublicKey,
+        amount,
+        signedXdr,
+      );
+    }
+    res.json({ success: true, ...result });
   } catch (err) {
-    console.error("Contribution failed:", err);
-    const status = err.message.includes("not found")
-      ? 404
-      : err.message.includes("not part of")
-        ? 403
-        : 500;
-    res.status(status).json({ error: err.message });
+    res.status(mapErrorStatus(err)).json({ error: err.message });
   }
 });
 
 /**
  * GET /:id/status
- * Stub for getting group status.
+ * Returns the full state of a group.
  */
-router.get("/:id/status", (req, res) => {
-  res.json({ message: "not implemented yet", endpoint: "GET /:id/status" });
+router.get("/:id/status", async (req, res) => {
+  try {
+    const status = await getGroupStatus(req.params.id);
+    res.json(status);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
 });
 
 /**
  * POST /:id/payout
- * Stub for triggering payout.
+ * Triggers payout for the current cycle when all members have contributed.
  */
-router.post("/:id/payout", (req, res) => {
-  res.json({ message: "not implemented yet", endpoint: "POST /:id/payout" });
+router.post("/:id/payout", async (req, res) => {
+  try {
+    const result = await triggerPayout(req.params.id, req.body || {});
+    res.json(result);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
 });
 
 /**
  * GET /:id/members
- * Stub for listing members.
+ * Lists all members of a group and their contribution/payout status.
  */
-router.get("/:id/members", (req, res) => {
-  res.json({ message: "not implemented yet", endpoint: "GET /:id/members" });
+router.get("/:id/members", async (req, res) => {
+  try {
+    const members = await getGroupMembers(req.params.id);
+    res.json(members);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /:id/members
+ * Adds a member to an active group before cycle 1 contributions start.
+ */
+router.post("/:id/members", async (req, res) => {
+  try {
+    const group = await addMember(req.params.id, req.body?.memberAddress);
+    res.status(201).json(group);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
 });
 
 module.exports = router;
