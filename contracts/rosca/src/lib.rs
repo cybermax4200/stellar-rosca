@@ -10,6 +10,11 @@ const INSTANCE_BUMP_AMOUNT: u32 = 518_400; // ~30 days
 const PERSISTENT_LIFETIME_THRESHOLD: u32 = 17_280; // ~1 day
 const PERSISTENT_BUMP_AMOUNT: u32 = 518_400; // ~30 days
 
+// ── Bounds Constants ─────────────────────────────────────────────────────────
+
+const MAX_MEMBERS: u32 = 50;
+const MAX_CYCLE_DURATION_DAYS: u32 = 365;
+
 // ── Storage keys ────────────────────────────────────────────────────────────
 
 #[contracttype]
@@ -104,6 +109,12 @@ fn extend_instance_ttl(env: &Env) {
         .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
+fn compute_cycle_deadline(group: &Group) -> u64 {
+    group
+        .cycle_started_at
+        .saturating_add((group.cycle_duration_days as u64).saturating_mul(86_400))
+}
+
 // ── Contract ─────────────────────────────────────────────────────────────────
 
 #[contract]
@@ -122,13 +133,13 @@ impl RoscaContract {
     ) -> Result<u32, ContractError> {
         admin.require_auth();
 
-        if members.len() < 2 {
+        if members.len() < 2 || members.len() > MAX_MEMBERS {
             return Err(ContractError::InvalidMembers);
         }
         if contribution_amount <= 0 {
             return Err(ContractError::InvalidAmount);
         }
-        if cycle_duration_days == 0 {
+        if cycle_duration_days == 0 || cycle_duration_days > MAX_CYCLE_DURATION_DAYS {
             return Err(ContractError::InvalidCycleDuration);
         }
 
@@ -406,7 +417,7 @@ impl RoscaContract {
             return Err(ContractError::GroupCompleted);
         }
 
-        let deadline = group.cycle_started_at + (group.cycle_duration_days as u64) * 86_400;
+        let deadline = compute_cycle_deadline(&group);
         if env.ledger().timestamp() < deadline {
             return Err(ContractError::CycleDeadlineNotPassed);
         }
@@ -459,6 +470,19 @@ impl RoscaContract {
             .instance()
             .get(&DataKey::GroupCounter)
             .unwrap_or(0u32)
+    }
+
+    /// Returns the unix timestamp (seconds) when the current cycle's deadline expires.
+    pub fn get_cycle_deadline(env: Env, group_id: u32) -> Result<u64, ContractError> {
+        let group = load_group(&env, group_id)?;
+        Ok(compute_cycle_deadline(&group))
+    }
+
+    /// Returns true if the group is not completed and the current cycle deadline has passed.
+    pub fn is_cycle_overdue(env: Env, group_id: u32) -> Result<bool, ContractError> {
+        let group = load_group(&env, group_id)?;
+        Ok(group.status != GroupStatus::Completed
+            && env.ledger().timestamp() >= compute_cycle_deadline(&group))
     }
 }
 
@@ -703,5 +727,161 @@ mod test {
         let status = client.get_group_status(&group_id);
         assert_eq!(status.current_cycle, 1);
         assert!(!status.members.get(0).unwrap().has_contributed);
+    }
+
+    #[test]
+    fn test_bounds_validation() {
+        let (env, token_id, admin, client) = setup_env();
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+
+        let mut valid_members = Vec::new(&env);
+        valid_members.push_back(m1.clone());
+        valid_members.push_back(m2.clone());
+
+        // Negative contribution amount
+        assert_eq!(
+            client.try_create_group(&admin, &token_id, &valid_members, &-10, &7),
+            Err(Ok(ContractError::InvalidAmount))
+        );
+
+        // Cycle duration above MAX_CYCLE_DURATION_DAYS (365)
+        assert_eq!(
+            client.try_create_group(&admin, &token_id, &valid_members, &100, &366),
+            Err(Ok(ContractError::InvalidCycleDuration))
+        );
+
+        // Members above MAX_MEMBERS (50)
+        let mut too_many = Vec::new(&env);
+        for _ in 0..=MAX_MEMBERS {
+            too_many.push_back(Address::generate(&env));
+        }
+        assert_eq!(
+            client.try_create_group(&admin, &token_id, &too_many, &100, &7),
+            Err(Ok(ContractError::InvalidMembers))
+        );
+    }
+
+    #[test]
+    fn test_cycle_deadline_and_overdue_views() {
+        let (env, token_id, admin, client) = setup_env();
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        mint_tokens(&env, &token_id, &m1, 500);
+        mint_tokens(&env, &token_id, &m2, 500);
+
+        let mut members = Vec::new(&env);
+        members.push_back(m1.clone());
+        members.push_back(m2.clone());
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000;
+        });
+
+        let group_id = client.create_group(&admin, &token_id, &members, &100, &7);
+        let expected_deadline = 1_000_000 + 7 * 86_400;
+        assert_eq!(client.get_cycle_deadline(&group_id), expected_deadline);
+        assert!(!client.is_cycle_overdue(&group_id));
+
+        // Advance to exact deadline -> overdue
+        env.ledger().with_mut(|li| {
+            li.timestamp = expected_deadline;
+        });
+        assert!(client.is_cycle_overdue(&group_id));
+
+        // Complete all 2 cycles -> overdue must be false for completed groups
+        for _ in 1..=2 {
+            client.contribute(&group_id, &m1, &100);
+            client.contribute(&group_id, &m2, &100);
+            client.trigger_payout(&group_id);
+        }
+        assert_eq!(
+            client.get_group_status(&group_id).status,
+            GroupStatus::Completed
+        );
+        assert!(!client.is_cycle_overdue(&group_id));
+    }
+
+    #[test]
+    fn test_state_transition_edge_cases() {
+        let (env, token_id, admin, client) = setup_env();
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        mint_tokens(&env, &token_id, &m1, 500);
+        mint_tokens(&env, &token_id, &m2, 500);
+
+        // GroupNotFound checks
+        assert_eq!(
+            client.try_get_group_status(&999),
+            Err(Ok(ContractError::GroupNotFound))
+        );
+        assert_eq!(
+            client.try_pause_group(&999),
+            Err(Ok(ContractError::GroupNotFound))
+        );
+        assert_eq!(
+            client.try_refund_cycle(&999),
+            Err(Ok(ContractError::GroupNotFound))
+        );
+        assert_eq!(
+            client.try_get_cycle_deadline(&999),
+            Err(Ok(ContractError::GroupNotFound))
+        );
+
+        let mut members = Vec::new(&env);
+        members.push_back(m1.clone());
+        members.push_back(m2.clone());
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 2_000_000;
+        });
+        let group_id = client.create_group(&admin, &token_id, &members, &100, &7);
+
+        // Unpause while active -> NotPaused
+        assert_eq!(
+            client.try_unpause_group(&group_id),
+            Err(Ok(ContractError::NotPaused))
+        );
+
+        // Contribute, pause, double-pause -> GroupPaused, refund while paused after deadline -> ok
+        client.contribute(&group_id, &m1, &100);
+        client.pause_group(&group_id);
+        assert_eq!(
+            client.try_pause_group(&group_id),
+            Err(Ok(ContractError::GroupPaused))
+        );
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 2_000_000 + 7 * 86_400;
+        });
+        client.refund_cycle(&group_id);
+        let token_client = TokenClient::new(&env, &token_id);
+        assert_eq!(token_client.balance(&m1), 500);
+
+        // Unpause and complete all cycles
+        client.unpause_group(&group_id);
+        for _ in 1..=2 {
+            client.contribute(&group_id, &m1, &100);
+            client.contribute(&group_id, &m2, &100);
+            client.trigger_payout(&group_id);
+        }
+
+        // Operations on Completed group must return GroupCompleted
+        assert_eq!(
+            client.try_contribute(&group_id, &m1, &100),
+            Err(Ok(ContractError::GroupCompleted))
+        );
+        assert_eq!(
+            client.try_trigger_payout(&group_id),
+            Err(Ok(ContractError::GroupCompleted))
+        );
+        assert_eq!(
+            client.try_pause_group(&group_id),
+            Err(Ok(ContractError::GroupCompleted))
+        );
+        assert_eq!(
+            client.try_refund_cycle(&group_id),
+            Err(Ok(ContractError::GroupCompleted))
+        );
     }
 }
