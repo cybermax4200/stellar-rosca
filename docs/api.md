@@ -47,7 +47,7 @@ Builds an unsigned Stellar/Soroban XDR transaction for client-side signing with 
 
 **Request body**
 
-`action`: `"create" | "contribute" | "payout"` plus action-specific parameters (`groupId`, `memberPublicKey`, `amount`, `callerPublicKey`, etc.).
+`action`: `"create" | "contribute" | "payout" | "pause" | "unpause" | "refund"` plus action-specific parameters (`groupId`, `memberPublicKey`, `amount`, `callerPublicKey`, `adminPublicKey`, etc.).
 
 **Response `200`**
 
@@ -62,7 +62,7 @@ Builds an unsigned Stellar/Soroban XDR transaction for client-side signing with 
 
 ## POST /groups/submit
 
-Submits a wallet-signed XDR transaction to Soroban/Horizon and updates backend state.
+Submits a wallet-signed XDR transaction to Soroban/Horizon and updates backend state for `action`: `"create" | "contribute" | "payout" | "pause" | "unpause" | "refund"`.
 
 ---
 
@@ -218,7 +218,7 @@ curl -X POST http://localhost:3000/api/groups/a1b2c3d4-.../contribute \
 
 ## GET /groups/:id/status
 
-Returns the current state of a group, including `currentRecipient`, `contributedThisCycle`, `allContributed`, `nextPayoutDate`, and `transactions`.
+Returns the current state of a group, including `currentRecipient`, `contributedThisCycle`, `allContributed`, `nextPayoutDate`, `cycleStartedAt`, `cycleDeadline`, `isCycleOverdue`, and `transactions`.
 
 **Path params**
 
@@ -268,3 +268,71 @@ Lists all members of a group along with `hasContributed`, `hasReceived`, and `is
 ## POST /groups/:id/members
 
 Adds a new member public key (`{ "memberAddress": "G..." }`) to an active group during cycle 1 before any contributions have been made.
+
+---
+
+## POST /groups/:id/pause
+
+Pauses an active group (admin only).
+
+**Request body**
+
+| Field            | Type   | Required | Description                                        |
+| ---------------- | ------ | -------- | -------------------------------------------------- |
+| `adminPublicKey` | string | yes*     | Admin public key (*or `adminSecret`)               |
+| `signedXdr`      | string | no       | Signed Soroban XDR (when using on-chain contract)  |
+
+**Errors**
+
+| Status | Condition                      |
+| ------ | ------------------------------ |
+| `400`  | Group is already completed     |
+| `403`  | Caller is not the group admin  |
+| `404`  | Group not found                |
+| `409`  | Group is already paused        |
+
+---
+
+## POST /groups/:id/unpause
+
+Resumes a paused group and resets `cycleStartedAt` (admin only).
+
+**Request body**
+
+| Field            | Type   | Required | Description                                        |
+| ---------------- | ------ | -------- | -------------------------------------------------- |
+| `adminPublicKey` | string | yes*     | Admin public key (*or `adminSecret`)               |
+| `signedXdr`      | string | no       | Signed Soroban XDR (when using on-chain contract)  |
+
+**Errors**
+
+| Status | Condition                      |
+| ------ | ------------------------------ |
+| `400`  | Group is not paused            |
+| `403`  | Caller is not the group admin  |
+| `404`  | Group not found                |
+
+---
+
+## POST /groups/:id/refund
+
+Refunds all current-cycle contributions and resets the cycle timer once `cycleDeadline` has passed (admin only).
+
+**Request body**
+
+| Field            | Type   | Required | Description                                        |
+| ---------------- | ------ | -------- | -------------------------------------------------- |
+| `adminPublicKey` | string | yes*     | Admin public key (*or `adminSecret`)               |
+| `signedXdr`      | string | no       | Signed Soroban XDR (when using on-chain contract)  |
+
+**Response `200`**
+
+Returns `success`, `txHash`, `cycle`, `refundedMembers`, `refundedAmount`, and `groupStatus`.
+
+**Errors**
+
+| Status | Condition                                  |
+| ------ | ------------------------------------------ |
+| `400`  | Cycle deadline not passed / already completed |
+| `403`  | Caller is not the group admin              |
+| `404`  | Group not found                            |

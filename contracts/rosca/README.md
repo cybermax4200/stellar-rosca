@@ -14,7 +14,7 @@ The ROSCA contract allows users to create groups where members contribute a fixe
 ## Functions
 
 ### `create_group`
-Initializes a new ROSCA group with a specified administrator, token contract, members, contribution amount, and cycle duration.
+Initializes a new ROSCA group with a specified administrator, token contract, members, contribution amount, and cycle duration. Enforces `2..=50` unique members (`MAX_MEMBERS = 50`), positive `contribution_amount`, and `1..=365` days (`MAX_CYCLE_DURATION_DAYS = 365`).
 - **Parameters**: `admin`, `token`, `members`, `contribution_amount`, `cycle_duration_days`
 - **Returns**: `Result<u32, ContractError>` (`group_id`)
 
@@ -51,6 +51,16 @@ Retrieves the current state and configuration of a group.
 ### `list_group_count`
 Returns the total number of groups created on the contract.
 - **Returns**: `u32`
+
+### `get_cycle_deadline`
+Returns the unix timestamp (in seconds) when the current cycle's deadline expires.
+- **Parameters**: `group_id`
+- **Returns**: `Result<u64, ContractError>`
+
+### `is_cycle_overdue`
+Returns `true` if the group is not completed and the current ledger timestamp is at or past the cycle deadline.
+- **Parameters**: `group_id`
+- **Returns**: `Result<bool, ContractError>`
 
 ## Build and Test
 
