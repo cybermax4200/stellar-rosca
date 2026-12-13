@@ -4,15 +4,21 @@ import { useCallback, useEffect, useState } from 'react';
 import CycleProgress from '../../components/CycleProgress';
 import { useWallet } from '../../context/WalletContext';
 import {
+  addMember,
   contribute,
   formatStroopsToXlm,
+  getExplorerTxUrl,
   getGroupMembers,
   getGroupStatus,
+  pauseGroup,
   prepareTx,
+  refundCycle,
   shortenAddress,
   submitSignedTx,
   triggerPayout,
+  unpauseGroup,
 } from '../../lib/api';
+import { isValidStellarAddress } from '../../lib/wallet';
 
 export default function GroupDetail() {
   const router = useRouter();
@@ -25,6 +31,9 @@ export default function GroupDetail() {
   const [error, setError] = useState('');
   const [actionMsg, setActionMsg] = useState('');
   const [memberSecret, setMemberSecret] = useState('');
+  const [newMemberAddress, setNewMemberAddress] = useState('');
+  const [adminKeyInput, setAdminKeyInput] = useState('');
+  const [copiedId, setCopiedId] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const loadGroup = useCallback(async () => {
@@ -78,6 +87,67 @@ export default function GroupDetail() {
     }
   }
 
+  function handleCopyId() {
+    if (!group || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    navigator.clipboard.writeText(group.id);
+    setCopiedId(true);
+    setTimeout(() => setCopiedId(false), 2000);
+  }
+
+  async function runAdminAction(actionName, apiFn, successLabel) {
+    if (!group) return;
+    const actor = publicKey || adminKeyInput.trim();
+    if (!actor) {
+      setError('Connect the admin wallet or enter the admin public key.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      const res = await apiFn(group.id, { adminPublicKey: actor });
+      if (res.requiresSignature && res.xdr) {
+        const signedXdr = await signXdr(res.xdr, res.networkPassphrase);
+        const submitted = await submitSignedTx({
+          action: actionName,
+          groupId: group.id,
+          adminPublicKey: actor,
+          signedXdr,
+        });
+        setActionMsg(`${successLabel} Tx: ${submitted.txHash}`);
+      } else {
+        setActionMsg(`${successLabel} Tx: ${res.txHash}`);
+      }
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddMember(e) {
+    e.preventDefault();
+    const addr = newMemberAddress.trim();
+    if (!isValidStellarAddress(addr)) {
+      setError('Please enter a valid Stellar public key (G...).');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      await addMember(group.id, addr);
+      setNewMemberAddress('');
+      setActionMsg(`Added member ${shortenAddress(addr)} to the circle.`);
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleContributeWithSecret(e) {
     e.preventDefault();
     if (!memberSecret.trim() || !group) return;
@@ -91,6 +161,67 @@ export default function GroupDetail() {
       });
       setMemberSecret('');
       setActionMsg(`Contribution recorded! Tx: ${res.txHash}`);
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleCopyId() {
+    if (!group || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    navigator.clipboard.writeText(group.id);
+    setCopiedId(true);
+    setTimeout(() => setCopiedId(false), 2000);
+  }
+
+  async function runAdminAction(actionName, apiFn, successLabel) {
+    if (!group) return;
+    const actor = publicKey || adminKeyInput.trim();
+    if (!actor) {
+      setError('Connect the admin wallet or enter the admin public key.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      const res = await apiFn(group.id, { adminPublicKey: actor });
+      if (res.requiresSignature && res.xdr) {
+        const signedXdr = await signXdr(res.xdr, res.networkPassphrase);
+        const submitted = await submitSignedTx({
+          action: actionName,
+          groupId: group.id,
+          adminPublicKey: actor,
+          signedXdr,
+        });
+        setActionMsg(`${successLabel} Tx: ${submitted.txHash}`);
+      } else {
+        setActionMsg(`${successLabel} Tx: ${res.txHash}`);
+      }
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddMember(e) {
+    e.preventDefault();
+    const addr = newMemberAddress.trim();
+    if (!isValidStellarAddress(addr)) {
+      setError('Please enter a valid Stellar public key (G...).');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      await addMember(group.id, addr);
+      setNewMemberAddress('');
+      setActionMsg(`Added member ${shortenAddress(addr)} to the circle.`);
       await loadGroup();
     } catch (err) {
       setError(err.message);
@@ -131,6 +262,67 @@ export default function GroupDetail() {
     }
   }
 
+  function handleCopyId() {
+    if (!group || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    navigator.clipboard.writeText(group.id);
+    setCopiedId(true);
+    setTimeout(() => setCopiedId(false), 2000);
+  }
+
+  async function runAdminAction(actionName, apiFn, successLabel) {
+    if (!group) return;
+    const actor = publicKey || adminKeyInput.trim();
+    if (!actor) {
+      setError('Connect the admin wallet or enter the admin public key.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      const res = await apiFn(group.id, { adminPublicKey: actor });
+      if (res.requiresSignature && res.xdr) {
+        const signedXdr = await signXdr(res.xdr, res.networkPassphrase);
+        const submitted = await submitSignedTx({
+          action: actionName,
+          groupId: group.id,
+          adminPublicKey: actor,
+          signedXdr,
+        });
+        setActionMsg(`${successLabel} Tx: ${submitted.txHash}`);
+      } else {
+        setActionMsg(`${successLabel} Tx: ${res.txHash}`);
+      }
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddMember(e) {
+    e.preventDefault();
+    const addr = newMemberAddress.trim();
+    if (!isValidStellarAddress(addr)) {
+      setError('Please enter a valid Stellar public key (G...).');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      await addMember(group.id, addr);
+      setNewMemberAddress('');
+      setActionMsg(`Added member ${shortenAddress(addr)} to the circle.`);
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (loading) {
     return (
       <div className="max-w-4xl mx-auto px-6 py-12 text-center text-gray-500">
@@ -163,14 +355,25 @@ export default function GroupDetail() {
           <h1 className="text-3xl font-bold text-gray-900 mt-1">
             {group.name || `Circle ${group.id.slice(0, 8)}`}
           </h1>
-          <p className="text-xs font-mono text-gray-400 mt-1">{group.id}</p>
+          <div className="flex items-center gap-2 mt-1">
+            <p className="text-xs font-mono text-gray-400">{group.id}</p>
+            <button
+              type="button"
+              onClick={handleCopyId}
+              className="text-xs px-2 py-0.5 rounded border border-gray-200 text-gray-500 hover:bg-gray-50"
+            >
+              {copiedId ? 'Copied!' : 'Copy ID'}
+            </button>
+          </div>
         </div>
 
         <span
           className={`self-start sm:self-center text-xs font-semibold px-3 py-1.5 rounded-full capitalize ${
             group.status === 'active'
               ? 'bg-green-100 text-green-700'
-              : 'bg-indigo-100 text-indigo-700'
+              : group.status === 'paused'
+                ? 'bg-amber-100 text-amber-800'
+                : 'bg-indigo-100 text-indigo-700'
           }`}
         >
           {group.status}
@@ -194,6 +397,7 @@ export default function GroupDetail() {
         totalCycles={group.totalCycles}
         nextPayoutDate={group.nextPayoutDate}
         status={group.status}
+        isCycleOverdue={Boolean(group.isCycleOverdue)}
       />
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -287,9 +491,90 @@ export default function GroupDetail() {
         </div>
       )}
 
+      {/* Admin Lifecycle Controls */}
+      {group.status !== 'completed' && (
+        <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-semibold text-gray-900">
+                Admin Controls
+              </h2>
+              <p className="text-xs text-gray-500">
+                Admin:{' '}
+                <span className="font-mono text-gray-700">
+                  {shortenAddress(group.admin)}
+                </span>
+                {publicKey && publicKey === group.admin && (
+                  <span className="ml-2 text-green-700 font-medium">
+                    (Connected)
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+
+          {!publicKey && (
+            <input
+              type="text"
+              value={adminKeyInput}
+              onChange={(e) => setAdminKeyInput(e.target.value)}
+              placeholder={`Admin Public Key (${shortenAddress(group.admin)})`}
+              className="w-full border border-gray-300 rounded-lg px-3 py-2 text-xs font-mono bg-white"
+            />
+          )}
+
+          <div className="flex flex-wrap gap-3">
+            {group.status === 'active' ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  runAdminAction('pause', pauseGroup, 'Circle paused.')
+                }
+                className="px-4 py-2 rounded-lg text-xs font-semibold border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 transition disabled:opacity-40"
+              >
+                Pause Circle
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  runAdminAction('unpause', unpauseGroup, 'Circle resumed.')
+                }
+                className="px-4 py-2 rounded-lg text-xs font-semibold border border-green-300 bg-green-50 text-green-800 hover:bg-green-100 transition disabled:opacity-40"
+              >
+                Resume Circle
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={busy || !group.isCycleOverdue}
+              title={
+                group.isCycleOverdue
+                  ? 'Refund all current-cycle contributions'
+                  : 'Available after the cycle deadline passes'
+              }
+              onClick={() =>
+                runAdminAction('refund', refundCycle, 'Cycle refunded.')
+              }
+              className="px-4 py-2 rounded-lg text-xs font-semibold border border-red-300 bg-red-50 text-red-700 hover:bg-red-100 transition disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Refund Overdue Cycle
+            </button>
+          </div>
+          {!group.isCycleOverdue && (
+            <p className="text-xs text-gray-400">
+              Cycle refund becomes available after {group.nextPayoutDate}.
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Members */}
-      <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-6">
-        <h2 className="text-lg font-semibold text-gray-900 mb-4">
+      <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-6 space-y-4">
+        <h2 className="text-lg font-semibold text-gray-900">
           Members ({membersData.length})
         </h2>
         <div className="divide-y divide-gray-100">
@@ -325,7 +610,53 @@ export default function GroupDetail() {
             </div>
           ))}
         </div>
+
+        {group.status === 'active' &&
+          group.currentCycle === 1 &&
+          group.contributedThisCycle.length === 0 && (
+            <form
+              onSubmit={handleAddMember}
+              className="pt-4 border-t border-gray-100 flex flex-col sm:flex-row gap-2"
+            >
+              <input
+                type="text"
+                value={newMemberAddress}
+                onChange={(e) => setNewMemberAddress(e.target.value)}
+                placeholder="Add new member public key (G...)"
+                className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-xs font-mono bg-white"
+              />
+              <button
+                type="submit"
+                disabled={busy || !newMemberAddress.trim()}
+                className="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition disabled:opacity-40"
+              >
+                + Add Member
+              </button>
+            </form>
+          )}
       </div>
+
+      {/* Payout Order Queue */}
+      {Array.isArray(group.recipientQueue) && group.recipientQueue.length > 0 && (
+        <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-6">
+          <h2 className="text-lg font-semibold text-gray-900 mb-3">
+            Remaining Payout Queue ({group.recipientQueue.length})
+          </h2>
+          <ol className="space-y-2 text-xs">
+            {group.recipientQueue.map((addr, idx) => (
+              <li
+                key={addr}
+                className="flex items-center justify-between p-2.5 rounded-lg bg-gray-50"
+              >
+                <span className="font-semibold text-indigo-700">
+                  #{idx + 1} {idx === 0 ? '(Next)' : ''}
+                </span>
+                <span className="font-mono text-gray-700 break-all">{addr}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
 
       {/* Transaction History */}
       {Array.isArray(group.transactions) && group.transactions.length > 0 && (
@@ -334,23 +665,37 @@ export default function GroupDetail() {
             Transaction History
           </h2>
           <div className="space-y-2 text-xs">
-            {group.transactions.map((tx, idx) => (
-              <div
-                key={idx}
-                className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-gray-50"
-              >
-                <span className="font-semibold capitalize text-gray-800">
-                  {tx.type} (Cycle {tx.cycle})
-                </span>
-                <span className="font-mono text-gray-600">
-                  {shortenAddress(tx.member || tx.recipient)} •{' '}
-                  {formatStroopsToXlm(tx.amount)} XLM
-                </span>
-                <span className="font-mono text-gray-400 truncate max-w-[200px]">
-                  {tx.txHash}
-                </span>
-              </div>
-            ))}
+            {group.transactions.map((tx, idx) => {
+              const explorerUrl = getExplorerTxUrl(tx.txHash);
+              return (
+                <div
+                  key={idx}
+                  className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-gray-50"
+                >
+                  <span className="font-semibold capitalize text-gray-800">
+                    {tx.type} (Cycle {tx.cycle})
+                  </span>
+                  <span className="font-mono text-gray-600">
+                    {shortenAddress(tx.member || tx.recipient || tx.admin)}
+                    {tx.amount > 0 ? ` • ${formatStroopsToXlm(tx.amount)} XLM` : ''}
+                  </span>
+                  {explorerUrl ? (
+                    <a
+                      href={explorerUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-mono text-indigo-600 hover:underline truncate max-w-[200px]"
+                    >
+                      {tx.txHash}
+                    </a>
+                  ) : (
+                    <span className="font-mono text-gray-400 truncate max-w-[200px]">
+                      {tx.txHash}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

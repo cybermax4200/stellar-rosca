@@ -109,6 +109,40 @@ export async function submitSignedTx(payload) {
   }
 }
 
+export async function pauseGroup(id, payload = {}) {
+  try {
+    const { data } = await client.post(`/api/groups/${id}/pause`, payload);
+    return data;
+  } catch (err) {
+    throw new Error(extractError(err));
+  }
+}
+
+export async function unpauseGroup(id, payload = {}) {
+  try {
+    const { data } = await client.post(`/api/groups/${id}/unpause`, payload);
+    return data;
+  } catch (err) {
+    throw new Error(extractError(err));
+  }
+}
+
+export async function refundCycle(id, payload = {}) {
+  try {
+    const { data } = await client.post(`/api/groups/${id}/refund`, payload);
+    return data;
+  } catch (err) {
+    throw new Error(extractError(err));
+  }
+}
+
+export function getExplorerTxUrl(txHash) {
+  if (typeof txHash === 'string' && /^[0-9a-f]{64}$/i.test(txHash)) {
+    return `https://stellar.expert/explorer/testnet/tx/${txHash}`;
+  }
+  return null;
+}
+
 export function formatStroopsToXlm(stroops) {
   if (typeof stroops !== 'number' || Number.isNaN(stroops)) return '0';
   const xlm = stroops / 10_000_000;
