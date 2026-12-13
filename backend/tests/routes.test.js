@@ -203,4 +203,104 @@ describe("HTTP API Routes", () => {
     const p2Body = await p2.json();
     expect(p2Body.groupStatus.status).toBe("completed");
   });
+
+  test("pause, unpause, and refund HTTP endpoints enforce auth and lifecycle rules", async () => {
+    const createRes = await fetch(`${baseUrl}/api/groups/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        adminPublicKey: admin.publicKey(),
+        members: [m1.publicKey(), m2.publicKey()],
+        contributionAmount: 10_000_000,
+        cycleDurationDays: 7,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json();
+
+    // Non-admin pause -> 403
+    const nonAdminPause = await fetch(`${baseUrl}/api/groups/${created.id}/pause`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ adminPublicKey: m1.publicKey() }),
+    });
+    expect(nonAdminPause.status).toBe(403);
+
+    // Admin pause -> 200
+    const pauseRes = await fetch(`${baseUrl}/api/groups/${created.id}/pause`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ adminPublicKey: admin.publicKey() }),
+    });
+    expect(pauseRes.status).toBe(200);
+    expect((await pauseRes.json()).groupStatus.status).toBe("paused");
+
+    // Double pause -> 409
+    const doublePause = await fetch(`${baseUrl}/api/groups/${created.id}/pause`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ adminPublicKey: admin.publicKey() }),
+    });
+    expect(doublePause.status).toBe(409);
+
+    // Contribute while paused -> 400
+    const pausedContrib = await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m1.secret(), amount: 10_000_000 }),
+    });
+    expect(pausedContrib.status).toBe(400);
+
+    // Admin unpause -> 200
+    const unpauseRes = await fetch(`${baseUrl}/api/groups/${created.id}/unpause`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ adminPublicKey: admin.publicKey() }),
+    });
+    expect(unpauseRes.status).toBe(200);
+    expect((await unpauseRes.json()).groupStatus.status).toBe("active");
+
+    // Unpause while active -> 400
+    const badUnpause = await fetch(`${baseUrl}/api/groups/${created.id}/unpause`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ adminPublicKey: admin.publicKey() }),
+    });
+    expect(badUnpause.status).toBe(400);
+
+    // Record a contribution, then test refund before and after deadline
+    const contribRes = await fetch(`${baseUrl}/api/groups/${created.id}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ memberSecret: m1.secret(), amount: 10_000_000 }),
+    });
+    expect(contribRes.status).toBe(200);
+
+    const earlyRefund = await fetch(`${baseUrl}/api/groups/${created.id}/refund`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ adminPublicKey: admin.publicKey() }),
+    });
+    expect(earlyRefund.status).toBe(400);
+
+    // Backdate cycleStartedAt past 7 days so cycle is overdue
+    const stored = store.getGroup(created.id);
+    stored.cycleStartedAt = Date.now() - 8 * 86_400_000;
+    store.saveGroup(stored);
+
+    const refundRes = await fetch(`${baseUrl}/api/groups/${created.id}/refund`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ adminPublicKey: admin.publicKey() }),
+    });
+    expect(refundRes.status).toBe(200);
+    const refundBody = await refundRes.json();
+    expect(refundBody.success).toBe(true);
+    expect(refundBody.refundedMembers).toEqual([m1.publicKey()]);
+
+    const statusAfter = await fetch(`${baseUrl}/api/groups/${created.id}/status`);
+    const statusJson = await statusAfter.json();
+    expect(statusJson.contributedThisCycle).toEqual([]);
+    expect(statusJson.transactions.some((t) => t.type === "refund")).toBe(true);
+  });
 });

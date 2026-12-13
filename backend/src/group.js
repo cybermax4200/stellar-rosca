@@ -190,9 +190,10 @@ async function getGroupStatus(groupId) {
     group.members.length > 0 &&
     group.members.every((m) => cycleContributions.includes(m));
 
-  const nextPayoutMs =
-    (group.cycleStartedAt || group.createdAt) +
-    group.cycleDurationDays * 86_400_000;
+  const nextPayoutMs = getCycleDeadlineMs(group);
+  const cycleStartedAt = group.cycleStartedAt || group.createdAt;
+  const isCycleOverdue =
+    group.status !== "completed" && Date.now() >= nextPayoutMs;
 
   let onChainStatus = null;
   if (group.contractGroupId && soroban.isContractConfigured()) {
@@ -224,6 +225,9 @@ async function getGroupStatus(groupId) {
       ? [...group.receivedMembers]
       : [],
     nextPayoutDate: new Date(nextPayoutMs).toISOString().split("T")[0],
+    cycleStartedAt,
+    cycleDeadline: nextPayoutMs,
+    isCycleOverdue,
     groupAccountPublicKey: group.groupAccountPublicKey || null,
     contractGroupId: group.contractGroupId || null,
     transactions: Array.isArray(group.transactions) ? [...group.transactions] : [],
@@ -295,6 +299,272 @@ async function addMember(groupId, memberAddress) {
   return group;
 }
 
+function getCycleDeadlineMs(group) {
+  return (
+    (group.cycleStartedAt || group.createdAt) +
+    group.cycleDurationDays * 86_400_000
+  );
+}
+
+function resolveAdminPublicKey(options = {}) {
+  if (options.adminSecret) {
+    return Keypair.fromSecret(options.adminSecret).publicKey();
+  }
+  if (options.adminPublicKey) {
+    if (!StrKey.isValidEd25519PublicKey(options.adminPublicKey)) {
+      throw new Error("Invalid adminPublicKey.");
+    }
+    return options.adminPublicKey;
+  }
+  throw new Error("Admin authorization required (adminPublicKey or adminSecret).");
+}
+
+function assertAdmin(group, adminPublicKey) {
+  if (adminPublicKey !== group.admin) {
+    throw new Error("Only the group admin can perform this action.");
+  }
+}
+
+async function resolveAdminTxOrPrepare(group, adminPublicKey, options, buildFn, offChainPrefix) {
+  if (!options.signedXdr && group.contractGroupId && soroban.isContractConfigured()) {
+    const prepared = await buildFn({
+      contractGroupId: group.contractGroupId,
+      adminPublicKey,
+    });
+    return { requiresSignature: true, ...prepared };
+  }
+  if (options.signedXdr && group.contractGroupId && soroban.isContractConfigured()) {
+    const res = await soroban.submitSignedTx(options.signedXdr);
+    return { txHash: res.txHash };
+  }
+  return { txHash: `${offChainPrefix}-${crypto.randomUUID()}` };
+}
+
+/**
+ * Prepares an unsigned Soroban transaction XDR for `pause_group`.
+ */
+async function preparePauseGroup(groupId, adminPublicKey) {
+  const group = store.getGroup(groupId);
+  if (!group) throw new Error(`Group not found: ${groupId}`);
+  const admin = resolveAdminPublicKey({ adminPublicKey });
+  assertAdmin(group, admin);
+  if (group.status === "completed") throw new Error("Group is already completed.");
+  if (group.status === "paused") throw new Error("Group is already paused.");
+  if (!group.contractGroupId || !soroban.isContractConfigured()) {
+    throw new Error("Soroban contract is not configured for this group.");
+  }
+  return soroban.buildPauseGroupTx({
+    contractGroupId: group.contractGroupId,
+    adminPublicKey: admin,
+  });
+}
+
+/**
+ * Prepares an unsigned Soroban transaction XDR for `unpause_group`.
+ */
+async function prepareUnpauseGroup(groupId, adminPublicKey) {
+  const group = store.getGroup(groupId);
+  if (!group) throw new Error(`Group not found: ${groupId}`);
+  const admin = resolveAdminPublicKey({ adminPublicKey });
+  assertAdmin(group, admin);
+  if (group.status !== "paused") throw new Error("Group is not paused.");
+  if (!group.contractGroupId || !soroban.isContractConfigured()) {
+    throw new Error("Soroban contract is not configured for this group.");
+  }
+  return soroban.buildUnpauseGroupTx({
+    contractGroupId: group.contractGroupId,
+    adminPublicKey: admin,
+  });
+}
+
+/**
+ * Prepares an unsigned Soroban transaction XDR for `refund_cycle`.
+ */
+async function prepareRefundCycle(groupId, adminPublicKey) {
+  const group = store.getGroup(groupId);
+  if (!group) throw new Error(`Group not found: ${groupId}`);
+  const admin = resolveAdminPublicKey({ adminPublicKey });
+  assertAdmin(group, admin);
+  if (group.status === "completed") throw new Error("Group is already completed.");
+  if (Date.now() < getCycleDeadlineMs(group)) {
+    throw new Error("Cycle deadline has not passed yet.");
+  }
+  if (!group.contractGroupId || !soroban.isContractConfigured()) {
+    throw new Error("Soroban contract is not configured for this group.");
+  }
+  return soroban.buildRefundCycleTx({
+    contractGroupId: group.contractGroupId,
+    adminPublicKey: admin,
+  });
+}
+
+/**
+ * Pauses an active ROSCA group (admin only).
+ */
+async function pauseGroup(groupId, options = {}) {
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+  const adminPublicKey = resolveAdminPublicKey(options);
+  assertAdmin(group, adminPublicKey);
+
+  if (group.status === "completed") {
+    throw new Error("Group is already completed.");
+  }
+  if (group.status === "paused") {
+    throw new Error("Group is already paused.");
+  }
+
+  const txResult = await resolveAdminTxOrPrepare(
+    group,
+    adminPublicKey,
+    options,
+    soroban.buildPauseGroupTx,
+    "pause",
+  );
+  if (txResult.requiresSignature) {
+    return txResult;
+  }
+
+  group.status = "paused";
+  store.saveGroup(group);
+  store.recordTransaction(group.id, {
+    type: "pause",
+    cycle: group.currentCycle,
+    admin: adminPublicKey,
+    amount: 0,
+    txHash: txResult.txHash,
+  });
+
+  return {
+    success: true,
+    txHash: txResult.txHash,
+    groupStatus: {
+      id: group.id,
+      status: group.status,
+      currentCycle: group.currentCycle,
+    },
+  };
+}
+
+/**
+ * Resumes a paused ROSCA group (admin only) and resets the cycle timer.
+ */
+async function unpauseGroup(groupId, options = {}) {
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+  const adminPublicKey = resolveAdminPublicKey(options);
+  assertAdmin(group, adminPublicKey);
+
+  if (group.status !== "paused") {
+    throw new Error("Group is not paused.");
+  }
+
+  const txResult = await resolveAdminTxOrPrepare(
+    group,
+    adminPublicKey,
+    options,
+    soroban.buildUnpauseGroupTx,
+    "unpause",
+  );
+  if (txResult.requiresSignature) {
+    return txResult;
+  }
+
+  group.status = "active";
+  group.cycleStartedAt = Date.now();
+  store.saveGroup(group);
+  store.recordTransaction(group.id, {
+    type: "unpause",
+    cycle: group.currentCycle,
+    admin: adminPublicKey,
+    amount: 0,
+    txHash: txResult.txHash,
+  });
+
+  return {
+    success: true,
+    txHash: txResult.txHash,
+    groupStatus: {
+      id: group.id,
+      status: group.status,
+      currentCycle: group.currentCycle,
+      cycleStartedAt: group.cycleStartedAt,
+    },
+  };
+}
+
+/**
+ * Refunds all current-cycle contributions after the cycle deadline has elapsed (admin only).
+ */
+async function refundCycle(groupId, options = {}) {
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+  const adminPublicKey = resolveAdminPublicKey(options);
+  assertAdmin(group, adminPublicKey);
+
+  if (group.status === "completed") {
+    throw new Error("Group is already completed.");
+  }
+
+  const deadline = getCycleDeadlineMs(group);
+  const now = options.now ?? Date.now();
+  if (now < deadline) {
+    throw new Error("Cycle deadline has not passed yet.");
+  }
+
+  const txResult = await resolveAdminTxOrPrepare(
+    group,
+    adminPublicKey,
+    options,
+    soroban.buildRefundCycleTx,
+    "refund",
+  );
+  if (txResult.requiresSignature) {
+    return txResult;
+  }
+
+  const refundedMembers = Array.isArray(group.contributions?.[group.currentCycle])
+    ? [...group.contributions[group.currentCycle]]
+    : [];
+
+  if (!group.contributions) {
+    group.contributions = {};
+  }
+  group.contributions[group.currentCycle] = [];
+  group.cycleStartedAt = now;
+  store.saveGroup(group);
+
+  const refundedAmount = refundedMembers.length * group.contributionAmount;
+  store.recordTransaction(group.id, {
+    type: "refund",
+    cycle: group.currentCycle,
+    admin: adminPublicKey,
+    refundedMembers,
+    amount: refundedAmount,
+    txHash: txResult.txHash,
+  });
+
+  return {
+    success: true,
+    txHash: txResult.txHash,
+    cycle: group.currentCycle,
+    refundedMembers,
+    refundedAmount,
+    groupStatus: {
+      id: group.id,
+      status: group.status,
+      currentCycle: group.currentCycle,
+      cycleStartedAt: group.cycleStartedAt,
+    },
+  };
+}
+
 module.exports = {
   createGroup,
   createGroupRecord,
@@ -303,5 +573,11 @@ module.exports = {
   getGroupStatus,
   getGroupMembers,
   addMember,
+  pauseGroup,
+  unpauseGroup,
+  refundCycle,
+  preparePauseGroup,
+  prepareUnpauseGroup,
+  prepareRefundCycle,
   store,
 };

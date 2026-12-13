@@ -11,10 +11,14 @@ jest.mock("../src/stellar", () => ({
 
 const {
   createGroup,
+  createGroupRecord,
   listGroups,
   getGroupStatus,
   getGroupMembers,
   addMember,
+  pauseGroup,
+  unpauseGroup,
+  refundCycle,
   store,
 } = require("../src/group");
 const { createMultisigAccount } = require("../src/stellar");
@@ -122,5 +126,63 @@ describe("Group Logic & Persistence", () => {
 
     delete process.env.DB_PATH;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("pauseGroup, unpauseGroup, and refundCycle enforce admin auth, state, and deadline", async () => {
+    const group = await createGroupRecord({
+      adminPublicKey,
+      members: [member1, member2],
+      contributionAmount: 10_000_000,
+      cycleDurationDays: 7,
+    });
+
+    // Non-admin cannot pause
+    await expect(
+      pauseGroup(group.id, { adminPublicKey: member1 }),
+    ).rejects.toThrow("Only the group admin");
+
+    // Admin pauses
+    const paused = await pauseGroup(group.id, { adminPublicKey });
+    expect(paused.success).toBe(true);
+    expect(paused.groupStatus.status).toBe("paused");
+
+    // Double pause fails
+    await expect(
+      pauseGroup(group.id, { adminPublicKey }),
+    ).rejects.toThrow("already paused");
+
+    // Admin unpauses
+    const unpaused = await unpauseGroup(group.id, { adminPublicKey });
+    expect(unpaused.success).toBe(true);
+    expect(unpaused.groupStatus.status).toBe("active");
+
+    // Unpause when active fails
+    await expect(
+      unpauseGroup(group.id, { adminPublicKey }),
+    ).rejects.toThrow("not paused");
+
+    // Simulate a contribution and check refund before vs after deadline
+    const saved = store.getGroup(group.id);
+    saved.contributions[1] = [member1];
+    store.saveGroup(saved);
+
+    const statusBefore = await getGroupStatus(group.id);
+    expect(statusBefore.isCycleOverdue).toBe(false);
+
+    await expect(
+      refundCycle(group.id, { adminPublicKey, now: saved.cycleStartedAt + 1000 }),
+    ).rejects.toThrow("Cycle deadline has not passed");
+
+    const afterDeadline = saved.cycleStartedAt + 7 * 86_400_000;
+    const refunded = await refundCycle(group.id, {
+      adminPublicKey,
+      now: afterDeadline,
+    });
+    expect(refunded.success).toBe(true);
+    expect(refunded.refundedMembers).toEqual([member1]);
+    expect(refunded.refundedAmount).toBe(10_000_000);
+
+    const statusAfter = await getGroupStatus(group.id);
+    expect(statusAfter.contributedThisCycle).toEqual([]);
   });
 });

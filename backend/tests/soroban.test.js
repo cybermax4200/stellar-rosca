@@ -92,6 +92,24 @@ describe("Soroban RPC Client", () => {
       callerPublicKey: admin,
     });
     expect(payoutRes.xdr).toBe("MOCK_PREPARED_XDR");
+
+    const pauseRes = await soroban.buildPauseGroupTx({
+      contractGroupId: 1,
+      adminPublicKey: admin,
+    });
+    expect(pauseRes.xdr).toBe("MOCK_PREPARED_XDR");
+
+    const unpauseRes = await soroban.buildUnpauseGroupTx({
+      contractGroupId: 1,
+      adminPublicKey: admin,
+    });
+    expect(unpauseRes.xdr).toBe("MOCK_PREPARED_XDR");
+
+    const refundRes = await soroban.buildRefundCycleTx({
+      contractGroupId: 1,
+      adminPublicKey: admin,
+    });
+    expect(refundRes.xdr).toBe("MOCK_PREPARED_XDR");
   });
 
   test("submitSignedTx polls until SUCCESS", async () => {

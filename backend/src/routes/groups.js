@@ -8,6 +8,12 @@ const {
   getGroupStatus,
   getGroupMembers,
   addMember,
+  pauseGroup,
+  unpauseGroup,
+  refundCycle,
+  preparePauseGroup,
+  prepareUnpauseGroup,
+  prepareRefundCycle,
 } = require("../group");
 const {
   recordContribution,
@@ -21,8 +27,8 @@ function mapErrorStatus(err) {
   const msg = (err && err.message) || "";
   const lower = msg.toLowerCase();
   if (lower.includes("not found")) return 404;
-  if (lower.includes("not part of")) return 403;
-  if (lower.includes("already contributed")) return 409;
+  if (lower.includes("not part of") || lower.includes("only the group admin")) return 403;
+  if (lower.includes("already contributed") || lower.includes("already paused")) return 409;
   if (
     lower.includes("must equal") ||
     lower.includes("must be") ||
@@ -30,6 +36,9 @@ function mapErrorStatus(err) {
     lower.includes("invalid") ||
     lower.includes("duplicate") ||
     lower.includes("not active") ||
+    lower.includes("not paused") ||
+    lower.includes("already completed") ||
+    lower.includes("deadline") ||
     lower.includes("not all members") ||
     lower.includes("cannot add") ||
     lower.includes("already in the group") ||
@@ -126,7 +135,9 @@ router.post("/prepare", async (req, res) => {
   const { action, groupId, ...params } = req.body;
 
   if (!action) {
-    return res.status(400).json({ error: "action is required (create | contribute | payout)." });
+    return res.status(400).json({
+      error: "action is required (create | contribute | payout | pause | unpause | refund).",
+    });
   }
 
   try {
@@ -146,6 +157,21 @@ router.post("/prepare", async (req, res) => {
     if (action === "payout") {
       if (!groupId) return res.status(400).json({ error: "groupId is required." });
       const prepared = await preparePayout(groupId, params.callerPublicKey);
+      return res.json(prepared);
+    }
+    if (action === "pause") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const prepared = await preparePauseGroup(groupId, params.adminPublicKey);
+      return res.json(prepared);
+    }
+    if (action === "unpause") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const prepared = await prepareUnpauseGroup(groupId, params.adminPublicKey);
+      return res.json(prepared);
+    }
+    if (action === "refund") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const prepared = await prepareRefundCycle(groupId, params.adminPublicKey);
       return res.json(prepared);
     }
     return res.status(400).json({ error: `Unsupported action: ${action}` });
@@ -195,6 +221,30 @@ router.post("/submit", async (req, res) => {
     if (action === "payout") {
       if (!groupId) return res.status(400).json({ error: "groupId is required." });
       const result = await triggerPayout(groupId, { signedXdr });
+      return res.json(result);
+    }
+    if (action === "pause") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const result = await pauseGroup(groupId, {
+        adminPublicKey: req.body.adminPublicKey,
+        signedXdr,
+      });
+      return res.json(result);
+    }
+    if (action === "unpause") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const result = await unpauseGroup(groupId, {
+        adminPublicKey: req.body.adminPublicKey,
+        signedXdr,
+      });
+      return res.json(result);
+    }
+    if (action === "refund") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const result = await refundCycle(groupId, {
+        adminPublicKey: req.body.adminPublicKey,
+        signedXdr,
+      });
       return res.json(result);
     }
     return res.status(400).json({ error: `Unsupported action: ${action}` });
@@ -287,6 +337,45 @@ router.post("/:id/members", async (req, res) => {
   try {
     const group = await addMember(req.params.id, req.body?.memberAddress);
     res.status(201).json(group);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /:id/pause
+ * Pauses an active group (admin only).
+ */
+router.post("/:id/pause", async (req, res) => {
+  try {
+    const result = await pauseGroup(req.params.id, req.body || {});
+    res.json(result);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /:id/unpause
+ * Resumes a paused group and resets the cycle timer (admin only).
+ */
+router.post("/:id/unpause", async (req, res) => {
+  try {
+    const result = await unpauseGroup(req.params.id, req.body || {});
+    res.json(result);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /:id/refund
+ * Refunds current-cycle contributions after the cycle deadline has passed (admin only).
+ */
+router.post("/:id/refund", async (req, res) => {
+  try {
+    const result = await refundCycle(req.params.id, req.body || {});
+    res.json(result);
   } catch (err) {
     res.status(mapErrorStatus(err)).json({ error: err.message });
   }

@@ -110,6 +110,30 @@ async function buildTriggerPayoutTx({ contractGroupId, callerPublicKey }) {
 }
 
 /**
+ * Builds and prepares an unsigned Soroban transaction for `pause_group`.
+ */
+async function buildPauseGroupTx({ contractGroupId, adminPublicKey }) {
+  const args = [nativeToScVal(Number(contractGroupId), { type: "u32" })];
+  return prepareContractCall(adminPublicKey, "pause_group", args);
+}
+
+/**
+ * Builds and prepares an unsigned Soroban transaction for `unpause_group`.
+ */
+async function buildUnpauseGroupTx({ contractGroupId, adminPublicKey }) {
+  const args = [nativeToScVal(Number(contractGroupId), { type: "u32" })];
+  return prepareContractCall(adminPublicKey, "unpause_group", args);
+}
+
+/**
+ * Builds and prepares an unsigned Soroban transaction for `refund_cycle`.
+ */
+async function buildRefundCycleTx({ contractGroupId, adminPublicKey }) {
+  const args = [nativeToScVal(Number(contractGroupId), { type: "u32" })];
+  return prepareContractCall(adminPublicKey, "refund_cycle", args);
+}
+
+/**
  * Submits a signed Soroban XDR transaction and polls until completion.
  */
 async function submitSignedTx(signedXdr) {
@@ -220,6 +244,9 @@ module.exports = {
   buildCreateGroupTx,
   buildContributeTx,
   buildTriggerPayoutTx,
+  buildPauseGroupTx,
+  buildUnpauseGroupTx,
+  buildRefundCycleTx,
   submitSignedTx,
   readGroupStatusOnChain,
   readCurrentRecipientOnChain,
