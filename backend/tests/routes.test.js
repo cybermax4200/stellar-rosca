@@ -303,4 +303,31 @@ describe("HTTP API Routes", () => {
     expect(statusJson.contributedThisCycle).toEqual([]);
     expect(statusJson.transactions.some((t) => t.type === "refund")).toBe(true);
   });
+
+  test("GET /:id/keeper-tasks reports overdue defaulter slash tasks", async () => {
+    const createRes = await fetch(`${baseUrl}/api/groups/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        adminPublicKey: admin.publicKey(),
+        members: [m1.publicKey(), m2.publicKey()],
+        contributionAmount: 10_000_000,
+        cycleDurationDays: 7,
+      }),
+    });
+    const created = await createRes.json();
+
+    const stored = store.getGroup(created.id);
+    stored.keeperFeeBps = 100;
+    stored.cycleStartedAt = Date.now() - 8 * 86_400_000;
+    store.saveGroup(stored);
+
+    const tasksRes = await fetch(`${baseUrl}/api/groups/${created.id}/keeper-tasks`);
+    expect(tasksRes.status).toBe(200);
+    const tasksBody = await tasksRes.json();
+    expect(tasksBody.isOverdue).toBe(true);
+    expect(tasksBody.tasks).toHaveLength(2);
+    expect(tasksBody.tasks[0].action).toBe("slash_defaulter");
+    expect(tasksBody.tasks[0].estimatedReward).toBe(100_000);
+  });
 });

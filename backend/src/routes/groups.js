@@ -24,6 +24,8 @@ const {
 } = require("../contribution");
 const { triggerPayout, preparePayout } = require("../payout");
 const soroban = require("../soroban");
+const { syncContractEvents } = require("../indexer");
+const { getInteractiveUrl } = require("../anchor");
 
 function mapErrorStatus(err) {
   const msg = (err && err.message) || "";
@@ -195,6 +197,19 @@ router.post("/prepare", async (req, res) => {
         return res.status(400).json({ error: "On-chain contractGroupId is required." });
       }
       const prepared = await soroban.buildSlashDefaulterTx({
+        contractGroupId: group.contractGroupId,
+        callerPublicKey: params.callerPublicKey,
+        defaulterPublicKey: params.defaulterPublicKey,
+      });
+      return res.json(prepared);
+    }
+    if (action === "evict_defaulter") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group || !group.contractGroupId) {
+        return res.status(400).json({ error: "On-chain contractGroupId is required." });
+      }
+      const prepared = await soroban.buildEvictDefaulterTx({
         contractGroupId: group.contractGroupId,
         callerPublicKey: params.callerPublicKey,
         defaulterPublicKey: params.defaulterPublicKey,
@@ -428,6 +443,43 @@ router.get("/:id/keeper-tasks", (req, res) => {
   try {
     const tasks = getKeeperTasks(req.params.id);
     res.json(tasks);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /sync-events
+ * Reconciles Soroban contract events into local state.
+ */
+router.post("/sync-events", async (req, res) => {
+  try {
+    const result = await syncContractEvents(req.body || {});
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /:id/anchor-url
+ * Requests a SEP-24 interactive deposit/withdraw URL for fiat on/off-ramp.
+ */
+router.post("/:id/anchor-url", async (req, res) => {
+  try {
+    const group = store.getGroup(req.params.id);
+    if (!group) {
+      return res.status(404).json({ error: `Group not found: ${req.params.id}` });
+    }
+    const result = await getInteractiveUrl({
+      type: req.body?.type || "deposit",
+      assetCode: req.body?.assetCode || group.assetCode || "USDC",
+      account: req.body?.account,
+      amount: req.body?.amount,
+      domain: req.body?.domain,
+      sep10Token: req.body?.sep10Token,
+    });
+    res.json(result);
   } catch (err) {
     res.status(mapErrorStatus(err)).json({ error: err.message });
   }

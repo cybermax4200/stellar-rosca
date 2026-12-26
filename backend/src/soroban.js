@@ -126,6 +126,22 @@ async function buildSlashDefaulterTx({
 }
 
 /**
+ * Builds and prepares an unsigned Soroban transaction for `evict_defaulter`.
+ */
+async function buildEvictDefaulterTx({
+  contractGroupId,
+  callerPublicKey,
+  defaulterPublicKey,
+}) {
+  const args = [
+    nativeToScVal(Number(contractGroupId), { type: "u32" }),
+    new Address(callerPublicKey).toScVal(),
+    new Address(defaulterPublicKey).toScVal(),
+  ];
+  return prepareContractCall(callerPublicKey, "evict_defaulter", args);
+}
+
+/**
  * Builds and prepares an unsigned Soroban transaction for `withdraw_collateral`.
  */
 async function buildWithdrawCollateralTx({ contractGroupId, memberPublicKey }) {
@@ -304,6 +320,7 @@ module.exports = {
   buildDepositCollateralTx,
   buildContributeTx,
   buildSlashDefaulterTx,
+  buildEvictDefaulterTx,
   buildTriggerPayoutTx,
   buildWithdrawCollateralTx,
   buildPauseGroupTx,
