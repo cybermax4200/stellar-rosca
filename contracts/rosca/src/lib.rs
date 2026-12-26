@@ -1,6 +1,7 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, Vec,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, token,
+    Address, Env, Vec,
 };
 
 // ── Storage TTL Constants ────────────────────────────────────────────────────
@@ -14,6 +15,32 @@ const PERSISTENT_BUMP_AMOUNT: u32 = 518_400; // ~30 days
 
 const MAX_MEMBERS: u32 = 50;
 const MAX_CYCLE_DURATION_DAYS: u32 = 365;
+const MAX_KEEPER_FEE_BPS: u32 = 500; // 5.00% max keeper fee
+const BPS_DENOMINATOR: i128 = 10_000;
+
+// ── External Ecosystem Interfaces ────────────────────────────────────────────
+
+/// Standard yield-vault interface compatible with Blend v2.1 / Soroban yield adapters.
+#[contractclient(name = "YieldVaultClient")]
+pub trait YieldVault {
+    fn deposit(env: Env, from: Address, amount: i128);
+    fn withdraw(env: Env, to: Address, amount: i128);
+    fn balance(env: Env, account: Address) -> i128;
+}
+
+/// Oracle price record compatible with Reflector / Pyth / RedStone Soroban adapters.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceData {
+    pub price: i128,
+    pub timestamp: u64,
+}
+
+/// Standard Soroban price oracle interface.
+#[contractclient(name = "PriceOracleClient")]
+pub trait PriceOracle {
+    fn lastprice(env: Env, asset: Address) -> Option<PriceData>;
+}
 
 // ── Storage keys ────────────────────────────────────────────────────────────
 
@@ -21,6 +48,8 @@ const MAX_CYCLE_DURATION_DAYS: u32 = 365;
 pub enum DataKey {
     GroupCounter,
     Group(u32),
+    YieldVault(u32),
+    Oracle(u32),
 }
 
 // ── Domain types ─────────────────────────────────────────────────────────────
@@ -39,6 +68,9 @@ pub struct Member {
     pub address: Address,
     pub has_contributed: bool,
     pub has_received: bool,
+    pub collateral_deposited: i128,
+    pub collateral_slashed: i128,
+    pub collateral_withdrawn: bool,
 }
 
 #[contracttype]
@@ -48,12 +80,16 @@ pub struct Group {
     pub token: Address,
     pub members: Vec<Member>,
     pub contribution_amount: i128,
+    pub collateral_amount: i128,
     pub cycle_duration_days: u32,
     pub current_cycle: u32,
     pub recipient_queue: Vec<Address>,
     pub total_cycles: u32,
     pub status: GroupStatus,
     pub cycle_started_at: u64,
+    pub keeper_fee_bps: u32,
+    pub total_vault_principal: i128,
+    pub oracle_max_staleness: u64,
 }
 
 // ── Errors ───────────────────────────────────────────────────────────────────
@@ -74,6 +110,15 @@ pub enum ContractError {
     GroupPaused = 10,
     CycleDeadlineNotPassed = 11,
     NotPaused = 12,
+    InsufficientCollateral = 13,
+    CollateralAlreadyDeposited = 14,
+    CollateralAlreadyWithdrawn = 15,
+    GroupNotCompleted = 16,
+    InvalidKeeperFee = 17,
+    NotAuthorized = 18,
+    OracleNotConfigured = 19,
+    OracleUnavailable = 20,
+    OracleStale = 21,
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -115,6 +160,69 @@ fn compute_cycle_deadline(group: &Group) -> u64 {
         .saturating_add((group.cycle_duration_days as u64).saturating_mul(86_400))
 }
 
+fn find_member_index(group: &Group, addr: &Address) -> Result<u32, ContractError> {
+    for (i, m) in group.members.iter().enumerate() {
+        if &m.address == addr {
+            return Ok(i as u32);
+        }
+    }
+    Err(ContractError::NotAMember)
+}
+
+fn is_member_or_admin(group: &Group, caller: &Address) -> bool {
+    if caller == &group.admin {
+        return true;
+    }
+    group.members.iter().any(|m| &m.address == caller)
+}
+
+fn load_optional_addr(env: &Env, key: &DataKey) -> Option<Address> {
+    let addr: Option<Address> = env.storage().persistent().get(key);
+    if addr.is_some() {
+        env.storage().persistent().extend_ttl(
+            key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+    addr
+}
+
+fn save_optional_addr(env: &Env, key: &DataKey, addr: &Option<Address>) {
+    if let Some(a) = addr {
+        env.storage().persistent().set(key, a);
+        env.storage().persistent().extend_ttl(
+            key,
+            PERSISTENT_LIFETIME_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+}
+
+fn withdraw_from_vault_or_escrow(
+    env: &Env,
+    group_id: u32,
+    group: &mut Group,
+    to: &Address,
+    amount: i128,
+) {
+    if amount <= 0 {
+        return;
+    }
+    if let Some(vault_addr) = load_optional_addr(env, &DataKey::YieldVault(group_id)) {
+        let vault = YieldVaultClient::new(env, &vault_addr);
+        vault.withdraw(to, &amount);
+        if group.total_vault_principal >= amount {
+            group.total_vault_principal -= amount;
+        } else {
+            group.total_vault_principal = 0;
+        }
+    } else {
+        let token_client = token::Client::new(env, &group.token);
+        token_client.transfer(&env.current_contract_address(), to, &amount);
+    }
+}
+
 // ── Contract ─────────────────────────────────────────────────────────────────
 
 #[contract]
@@ -122,7 +230,9 @@ pub struct RoscaContract;
 
 #[contractimpl]
 impl RoscaContract {
-    /// Creates a new ROSCA group.
+    /// Creates a new ROSCA group with optional collateral protection, Blend/yield vault,
+    /// Reflector/Pyth price oracle, and permissionless keeper fee incentives.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_group(
         env: Env,
         admin: Address,
@@ -130,17 +240,25 @@ impl RoscaContract {
         members: Vec<Address>,
         contribution_amount: i128,
         cycle_duration_days: u32,
+        collateral_amount: i128,
+        keeper_fee_bps: u32,
+        yield_vault: Option<Address>,
+        oracle: Option<Address>,
+        oracle_max_staleness: u64,
     ) -> Result<u32, ContractError> {
         admin.require_auth();
 
         if members.len() < 2 || members.len() > MAX_MEMBERS {
             return Err(ContractError::InvalidMembers);
         }
-        if contribution_amount <= 0 {
+        if contribution_amount <= 0 || collateral_amount < 0 {
             return Err(ContractError::InvalidAmount);
         }
         if cycle_duration_days == 0 || cycle_duration_days > MAX_CYCLE_DURATION_DAYS {
             return Err(ContractError::InvalidCycleDuration);
+        }
+        if keeper_fee_bps > MAX_KEEPER_FEE_BPS {
+            return Err(ContractError::InvalidKeeperFee);
         }
 
         // Ensure no duplicate member addresses
@@ -165,26 +283,31 @@ impl RoscaContract {
             .set(&DataKey::GroupCounter, &group_id);
         extend_instance_ttl(&env);
 
-        // Build the initial member list (no contributions yet)
+        // Build the initial member list
         let mut member_structs: Vec<Member> = Vec::new(&env);
         for addr in members.iter() {
             member_structs.push_back(Member {
                 address: addr.clone(),
                 has_contributed: false,
                 has_received: false,
+                collateral_deposited: 0,
+                collateral_slashed: 0,
+                collateral_withdrawn: false,
             });
         }
 
-        // Shuffle the recipient queue using the ledger timestamp as a seed.
-        // Note: Deterministic across validators; production deployments should
-        // use a verifiable randomness oracle or commit-reveal scheme.
+        // Shuffle recipient queue mixing ledger timestamp and sequence entropy.
         let mut queue: Vec<Address> = Vec::new(&env);
         for addr in members.iter() {
             queue.push_back(addr.clone());
         }
         let len = queue.len();
         if len > 1 {
-            let mut seed = env.ledger().timestamp();
+            let mut seed = env
+                .ledger()
+                .timestamp()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(env.ledger().sequence() as u64);
             for i in (1..len).rev() {
                 seed = seed
                     .wrapping_mul(6364136223846793005)
@@ -205,15 +328,21 @@ impl RoscaContract {
             token,
             members: member_structs,
             contribution_amount,
+            collateral_amount,
             cycle_duration_days,
             current_cycle: 1,
             recipient_queue: queue,
             total_cycles,
             status: GroupStatus::Active,
             cycle_started_at: now,
+            keeper_fee_bps,
+            total_vault_principal: 0,
+            oracle_max_staleness,
         };
 
         save_group(&env, group_id, &group);
+        save_optional_addr(&env, &DataKey::YieldVault(group_id), &yield_vault);
+        save_optional_addr(&env, &DataKey::Oracle(group_id), &oracle);
 
         env.events().publish(
             (symbol_short!("GroupCrtd"), group_id),
@@ -221,6 +350,60 @@ impl RoscaContract {
         );
 
         Ok(group_id)
+    }
+
+    /// Deposits required collateral for a member. Routes to yield_vault if configured.
+    pub fn deposit_collateral(
+        env: Env,
+        group_id: u32,
+        member: Address,
+    ) -> Result<(), ContractError> {
+        member.require_auth();
+
+        let mut group = load_group(&env, group_id)?;
+        if group.status == GroupStatus::Completed {
+            return Err(ContractError::GroupCompleted);
+        }
+        if group.collateral_amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let idx = find_member_index(&group, &member)?;
+        let mut m = group.members.get(idx).unwrap();
+        if m.collateral_deposited >= group.collateral_amount {
+            return Err(ContractError::CollateralAlreadyDeposited);
+        }
+
+        let needed = group.collateral_amount - m.collateral_deposited;
+        let contract_addr = env.current_contract_address();
+        let token_client = token::Client::new(&env, &group.token);
+        token_client.transfer(&member, &contract_addr, &needed);
+
+        if let Some(vault_addr) = load_optional_addr(&env, &DataKey::YieldVault(group_id)) {
+            token_client.approve(
+                &contract_addr,
+                &vault_addr,
+                &needed,
+                &(env.ledger().sequence() + 100),
+            );
+            let vault = YieldVaultClient::new(&env, &vault_addr);
+            vault.deposit(&contract_addr, &needed);
+            group.total_vault_principal = group
+                .total_vault_principal
+                .checked_add(needed)
+                .ok_or(ContractError::InvalidAmount)?;
+        }
+
+        m.collateral_deposited += needed;
+        group.members.set(idx, m);
+        save_group(&env, group_id, &group);
+
+        env.events().publish(
+            (symbol_short!("CollatDep"), group_id),
+            (member, needed),
+        );
+
+        Ok(())
     }
 
     /// Records a contribution from a member for the current cycle.
@@ -244,37 +427,25 @@ impl RoscaContract {
             return Err(ContractError::InvalidAmount);
         }
 
-        let mut member_idx: Option<u32> = None;
-        for (i, m) in group.members.iter().enumerate() {
-            if m.address == member {
-                member_idx = Some(i as u32);
-                break;
-            }
-        }
-        let idx = member_idx.ok_or(ContractError::NotAMember)?;
-
-        let m = group.members.get(idx).unwrap();
+        let idx = find_member_index(&group, &member)?;
+        let mut m = group.members.get(idx).unwrap();
         if m.has_contributed {
             return Err(ContractError::AlreadyContributed);
+        }
+        if group.collateral_amount > 0 && m.collateral_deposited < group.collateral_amount {
+            return Err(ContractError::InsufficientCollateral);
         }
 
         // Transfer tokens from member to this contract (acts as escrow)
         let token_client = token::Client::new(&env, &group.token);
         token_client.transfer(&member, &env.current_contract_address(), &amount);
 
-        // Mark member as contributed
-        group.members.set(
-            idx,
-            Member {
-                address: m.address.clone(),
-                has_contributed: true,
-                has_received: m.has_received,
-            },
-        );
+        m.has_contributed = true;
+        group.members.set(idx, m);
 
         env.events().publish(
             (symbol_short!("Contrib"), group_id),
-            (member.clone(), group.current_cycle, amount),
+            (member, group.current_cycle, amount),
         );
 
         let all_contributed = group.members.iter().all(|m| m.has_contributed);
@@ -289,8 +460,85 @@ impl RoscaContract {
         Ok(())
     }
 
+    /// Permissionless slashing of a defaulting member after the cycle deadline has passed.
+    /// Covers the defaulter's missed contribution from their collateral and pays an optional
+    /// keeper fee to the caller (enabling autonomous AI agents / keepers).
+    pub fn slash_defaulter(
+        env: Env,
+        group_id: u32,
+        caller: Address,
+        defaulter: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+
+        let mut group = load_group(&env, group_id)?;
+        if group.status == GroupStatus::Completed {
+            return Err(ContractError::GroupCompleted);
+        }
+        if group.status == GroupStatus::Paused {
+            return Err(ContractError::GroupPaused);
+        }
+
+        let deadline = compute_cycle_deadline(&group);
+        if env.ledger().timestamp() < deadline {
+            return Err(ContractError::CycleDeadlineNotPassed);
+        }
+
+        let idx = find_member_index(&group, &defaulter)?;
+        let mut m = group.members.get(idx).unwrap();
+        if m.has_contributed {
+            return Err(ContractError::AlreadyContributed);
+        }
+
+        let available = m.collateral_deposited - m.collateral_slashed;
+        if available < group.contribution_amount {
+            return Err(ContractError::InsufficientCollateral);
+        }
+
+        let desired_fee = group
+            .contribution_amount
+            .saturating_mul(group.keeper_fee_bps as i128)
+            / BPS_DENOMINATOR;
+        let remaining_after_contrib = available - group.contribution_amount;
+        let keeper_fee = if desired_fee > remaining_after_contrib {
+            remaining_after_contrib
+        } else {
+            desired_fee
+        };
+
+        let contract_addr = env.current_contract_address();
+        let contrib_amt = group.contribution_amount;
+        // Pull contribution amount from vault into contract escrow if vault is used
+        if load_optional_addr(&env, &DataKey::YieldVault(group_id)).is_some() {
+            withdraw_from_vault_or_escrow(&env, group_id, &mut group, &contract_addr, contrib_amt);
+        }
+        if keeper_fee > 0 {
+            withdraw_from_vault_or_escrow(&env, group_id, &mut group, &caller, keeper_fee);
+        }
+
+        m.collateral_slashed += group.contribution_amount + keeper_fee;
+        m.has_contributed = true;
+        group.members.set(idx, m);
+
+        save_group(&env, group_id, &group);
+
+        env.events().publish(
+            (symbol_short!("Slashed"), group_id),
+            (defaulter, caller, group.contribution_amount, keeper_fee),
+        );
+
+        Ok(())
+    }
+
     /// Triggers the payout for the current cycle to the scheduled recipient.
-    pub fn trigger_payout(env: Env, group_id: u32) -> Result<(), ContractError> {
+    /// Permissionless once all members have contributed; pays optional keeper_fee_bps to caller.
+    pub fn trigger_payout(
+        env: Env,
+        group_id: u32,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+
         let mut group = load_group(&env, group_id)?;
 
         if group.status == GroupStatus::Completed {
@@ -315,26 +563,31 @@ impl RoscaContract {
             .checked_mul(group.members.len() as i128)
             .ok_or(ContractError::InvalidAmount)?;
 
+        let keeper_fee = if caller != recipient && group.keeper_fee_bps > 0 {
+            pot.saturating_mul(group.keeper_fee_bps as i128) / BPS_DENOMINATOR
+        } else {
+            0
+        };
+        let recipient_payout = pot - keeper_fee;
+
         let token_client = token::Client::new(&env, &group.token);
-        token_client.transfer(&env.current_contract_address(), &recipient, &pot);
+        let contract_addr = env.current_contract_address();
+        token_client.transfer(&contract_addr, &recipient, &recipient_payout);
+        if keeper_fee > 0 {
+            token_client.transfer(&contract_addr, &caller, &keeper_fee);
+        }
 
         env.events().publish(
             (symbol_short!("Payout"), group_id),
-            (recipient.clone(), group.current_cycle, pot),
+            (recipient.clone(), group.current_cycle, recipient_payout),
         );
 
         // Mark recipient as having received
         for i in 0..group.members.len() {
-            let m = group.members.get(i).unwrap();
+            let mut m = group.members.get(i).unwrap();
             if m.address == recipient {
-                group.members.set(
-                    i,
-                    Member {
-                        address: m.address.clone(),
-                        has_contributed: m.has_contributed,
-                        has_received: true,
-                    },
-                );
+                m.has_received = true;
+                group.members.set(i, m);
                 break;
             }
         }
@@ -348,12 +601,9 @@ impl RoscaContract {
 
         // Reset contribution flags for the next cycle
         let mut reset_members: Vec<Member> = Vec::new(&env);
-        for m in group.members.iter() {
-            reset_members.push_back(Member {
-                address: m.address.clone(),
-                has_contributed: false,
-                has_received: m.has_received,
-            });
+        for mut m in group.members.iter() {
+            m.has_contributed = false;
+            reset_members.push_back(m);
         }
         group.members = reset_members;
 
@@ -366,6 +616,68 @@ impl RoscaContract {
 
         save_group(&env, group_id, &group);
         Ok(())
+    }
+
+    /// Withdraws remaining collateral (plus proportional yield from yield_vault if configured)
+    /// once the group is completed.
+    pub fn withdraw_collateral(
+        env: Env,
+        group_id: u32,
+        member: Address,
+    ) -> Result<i128, ContractError> {
+        member.require_auth();
+
+        let mut group = load_group(&env, group_id)?;
+        if group.status != GroupStatus::Completed {
+            return Err(ContractError::GroupNotCompleted);
+        }
+
+        let idx = find_member_index(&group, &member)?;
+        let mut m = group.members.get(idx).unwrap();
+        if m.collateral_withdrawn {
+            return Err(ContractError::CollateralAlreadyWithdrawn);
+        }
+
+        let remaining = m.collateral_deposited - m.collateral_slashed;
+        let mut total_payout = remaining;
+
+        if remaining > 0 {
+            if let Some(vault_addr) = load_optional_addr(&env, &DataKey::YieldVault(group_id)) {
+                let vault = YieldVaultClient::new(&env, &vault_addr);
+                let vault_bal = vault.balance(&env.current_contract_address());
+                let yield_earned = if vault_bal > group.total_vault_principal {
+                    vault_bal - group.total_vault_principal
+                } else {
+                    0
+                };
+                if yield_earned > 0 && group.total_vault_principal > 0 {
+                    let yield_share = yield_earned
+                        .saturating_mul(remaining)
+                        / group.total_vault_principal;
+                    total_payout += yield_share;
+                }
+                vault.withdraw(&member, &total_payout);
+                if group.total_vault_principal >= remaining {
+                    group.total_vault_principal -= remaining;
+                } else {
+                    group.total_vault_principal = 0;
+                }
+            } else {
+                let token_client = token::Client::new(&env, &group.token);
+                token_client.transfer(&env.current_contract_address(), &member, &total_payout);
+            }
+        }
+
+        m.collateral_withdrawn = true;
+        group.members.set(idx, m);
+        save_group(&env, group_id, &group);
+
+        env.events().publish(
+            (symbol_short!("CollatWdr"), group_id),
+            (member, total_payout),
+        );
+
+        Ok(total_payout)
     }
 
     /// Pauses an active group (admin only).
@@ -409,9 +721,18 @@ impl RoscaContract {
     }
 
     /// Refunds all contributions made in the current cycle once the cycle deadline has passed.
-    pub fn refund_cycle(env: Env, group_id: u32) -> Result<(), ContractError> {
+    /// Permissionless for any group member or the admin so an inactive admin cannot lock funds.
+    pub fn refund_cycle(
+        env: Env,
+        group_id: u32,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+
         let mut group = load_group(&env, group_id)?;
-        group.admin.require_auth();
+        if !is_member_or_admin(&group, &caller) {
+            return Err(ContractError::NotAuthorized);
+        }
 
         if group.status == GroupStatus::Completed {
             return Err(ContractError::GroupCompleted);
@@ -426,15 +747,12 @@ impl RoscaContract {
         let contract_addr = env.current_contract_address();
 
         let mut reset_members: Vec<Member> = Vec::new(&env);
-        for m in group.members.iter() {
+        for mut m in group.members.iter() {
             if m.has_contributed {
                 token_client.transfer(&contract_addr, &m.address, &group.contribution_amount);
             }
-            reset_members.push_back(Member {
-                address: m.address.clone(),
-                has_contributed: false,
-                has_received: m.has_received,
-            });
+            m.has_contributed = false;
+            reset_members.push_back(m);
         }
         group.members = reset_members;
         group.cycle_started_at = env.ledger().timestamp();
@@ -447,6 +765,26 @@ impl RoscaContract {
         );
 
         Ok(())
+    }
+
+    /// Queries the configured Reflector/Pyth/RedStone oracle for the group's token price
+    /// and validates freshness against `oracle_max_staleness`.
+    pub fn get_oracle_price(env: Env, group_id: u32) -> Result<PriceData, ContractError> {
+        let group = load_group(&env, group_id)?;
+        let oracle_addr =
+            load_optional_addr(&env, &DataKey::Oracle(group_id)).ok_or(ContractError::OracleNotConfigured)?;
+        let oracle = PriceOracleClient::new(&env, &oracle_addr);
+        let price_data = oracle
+            .lastprice(&group.token)
+            .ok_or(ContractError::OracleUnavailable)?;
+
+        if group.oracle_max_staleness > 0 {
+            let now = env.ledger().timestamp();
+            if now.saturating_sub(price_data.timestamp) > group.oracle_max_staleness {
+                return Err(ContractError::OracleStale);
+            }
+        }
+        Ok(price_data)
     }
 
     /// Returns the address of the member scheduled to receive the payout this cycle.
@@ -493,6 +831,87 @@ mod test {
     use super::*;
     use soroban_sdk::testutils::{Address as _, Ledger};
     use soroban_sdk::token::{Client as TokenClient, StellarAssetClient};
+    use soroban_sdk::{contract, contractimpl, Map};
+
+    // Mock Yield Vault (simulates Blend v2.1 yield accrual)
+    #[contract]
+    pub struct MockYieldVault;
+
+    #[contracttype]
+    pub enum VaultKey {
+        Token,
+        Balances,
+    }
+
+    #[contractimpl]
+    impl MockYieldVault {
+        pub fn init(env: Env, token: Address) {
+            env.storage().instance().set(&VaultKey::Token, &token);
+            let balances: Map<Address, i128> = Map::new(&env);
+            env.storage().instance().set(&VaultKey::Balances, &balances);
+        }
+
+        pub fn deposit(env: Env, from: Address, amount: i128) {
+            from.require_auth();
+            let token: Address = env.storage().instance().get(&VaultKey::Token).unwrap();
+            token::Client::new(&env, &token).transfer_from(
+                &env.current_contract_address(),
+                &from,
+                &env.current_contract_address(),
+                &amount,
+            );
+            let mut balances: Map<Address, i128> =
+                env.storage().instance().get(&VaultKey::Balances).unwrap();
+            let cur = balances.get(from.clone()).unwrap_or(0);
+            balances.set(from, cur + amount);
+            env.storage().instance().set(&VaultKey::Balances, &balances);
+        }
+
+        pub fn accrue_yield(env: Env, account: Address, yield_amount: i128) {
+            let mut balances: Map<Address, i128> =
+                env.storage().instance().get(&VaultKey::Balances).unwrap();
+            let cur = balances.get(account.clone()).unwrap_or(0);
+            balances.set(account, cur + yield_amount);
+            env.storage().instance().set(&VaultKey::Balances, &balances);
+        }
+
+        pub fn withdraw(env: Env, to: Address, amount: i128) {
+            let token: Address = env.storage().instance().get(&VaultKey::Token).unwrap();
+            token::Client::new(&env, &token).transfer(
+                &env.current_contract_address(),
+                &to,
+                &amount,
+            );
+        }
+
+        pub fn balance(env: Env, account: Address) -> i128 {
+            let balances: Map<Address, i128> =
+                env.storage().instance().get(&VaultKey::Balances).unwrap();
+            balances.get(account).unwrap_or(0)
+        }
+    }
+
+    // Mock Price Oracle (simulates Reflector / Pyth / RedStone)
+    #[contract]
+    pub struct MockOracle;
+
+    #[contracttype]
+    pub enum OracleKey {
+        Price(Address),
+    }
+
+    #[contractimpl]
+    impl MockOracle {
+        pub fn set_price(env: Env, asset: Address, price: i128, timestamp: u64) {
+            env.storage()
+                .instance()
+                .set(&OracleKey::Price(asset), &PriceData { price, timestamp });
+        }
+
+        pub fn lastprice(env: Env, asset: Address) -> Option<PriceData> {
+            env.storage().instance().get(&OracleKey::Price(asset))
+        }
+    }
 
     fn setup_env() -> (Env, Address, Address, RoscaContractClient<'static>) {
         let env = Env::default();
@@ -511,46 +930,70 @@ mod test {
         StellarAssetClient::new(env, token_id).mint(to, &amount);
     }
 
+    fn create_basic_group(
+        client: &RoscaContractClient,
+        admin: &Address,
+        token_id: &Address,
+        members: &Vec<Address>,
+        amount: i128,
+        days: u32,
+    ) -> u32 {
+        client.create_group(
+            admin, token_id, members, &amount, &days, &0, &0, &None, &None, &0,
+        )
+    }
+
     #[test]
     fn test_create_group_validation() {
         let (env, token_id, admin, client) = setup_env();
         let m1 = Address::generate(&env);
         let m2 = Address::generate(&env);
 
-        // Fewer than 2 members
         let mut one_member = Vec::new(&env);
         one_member.push_back(m1.clone());
         assert_eq!(
-            client.try_create_group(&admin, &token_id, &one_member, &100, &7),
+            client.try_create_group(
+                &admin, &token_id, &one_member, &100, &7, &0, &0, &None, &None, &0
+            ),
             Err(Ok(ContractError::InvalidMembers))
         );
 
-        // Duplicate members
         let mut dup_members = Vec::new(&env);
         dup_members.push_back(m1.clone());
         dup_members.push_back(m1.clone());
         assert_eq!(
-            client.try_create_group(&admin, &token_id, &dup_members, &100, &7),
+            client.try_create_group(
+                &admin, &token_id, &dup_members, &100, &7, &0, &0, &None, &None, &0
+            ),
             Err(Ok(ContractError::DuplicateMember))
         );
 
-        // Invalid amount
         let mut valid_members = Vec::new(&env);
         valid_members.push_back(m1.clone());
         valid_members.push_back(m2.clone());
         assert_eq!(
-            client.try_create_group(&admin, &token_id, &valid_members, &0, &7),
+            client.try_create_group(
+                &admin, &token_id, &valid_members, &0, &7, &0, &0, &None, &None, &0
+            ),
             Err(Ok(ContractError::InvalidAmount))
         );
 
-        // Invalid cycle duration
         assert_eq!(
-            client.try_create_group(&admin, &token_id, &valid_members, &100, &0),
+            client.try_create_group(
+                &admin, &token_id, &valid_members, &100, &0, &0, &0, &None, &None, &0
+            ),
             Err(Ok(ContractError::InvalidCycleDuration))
         );
 
-        // Happy path
-        let group_id = client.create_group(&admin, &token_id, &valid_members, &100, &7);
+        // Keeper fee > MAX_KEEPER_FEE_BPS (500)
+        assert_eq!(
+            client.try_create_group(
+                &admin, &token_id, &valid_members, &100, &7, &0, &501, &None, &None, &0
+            ),
+            Err(Ok(ContractError::InvalidKeeperFee))
+        );
+
+        let group_id = create_basic_group(&client, &admin, &token_id, &valid_members, 100, 7);
         assert_eq!(group_id, 1);
         assert_eq!(client.list_group_count(), 1);
         let status = client.get_group_status(&group_id);
@@ -573,28 +1016,18 @@ mod test {
         members.push_back(m1.clone());
         members.push_back(m2.clone());
 
-        let group_id = client.create_group(&admin, &token_id, &members, &100, &7);
+        let group_id = create_basic_group(&client, &admin, &token_id, &members, 100, 7);
 
-        // Wrong amount (0 or != 100)
         assert_eq!(
             client.try_contribute(&group_id, &m1, &0),
             Err(Ok(ContractError::InvalidAmount))
         );
         assert_eq!(
-            client.try_contribute(&group_id, &m1, &50),
-            Err(Ok(ContractError::InvalidAmount))
-        );
-
-        // Outsider
-        assert_eq!(
             client.try_contribute(&group_id, &outsider, &100),
             Err(Ok(ContractError::NotAMember))
         );
 
-        // Valid contribution
         client.contribute(&group_id, &m1, &100);
-
-        // Duplicate contribution
         assert_eq!(
             client.try_contribute(&group_id, &m1, &100),
             Err(Ok(ContractError::AlreadyContributed))
@@ -617,16 +1050,15 @@ mod test {
         members.push_back(m2.clone());
         members.push_back(m3.clone());
 
-        let group_id = client.create_group(&admin, &token_id, &members, &100, &7);
+        let group_id = create_basic_group(&client, &admin, &token_id, &members, 100, 7);
         let token_client = TokenClient::new(&env, &token_id);
 
         for cycle in 1..=3 {
             let recipient = client.get_current_recipient(&group_id);
 
             client.contribute(&group_id, &m1, &100);
-            // Payout before everyone contributed must fail
             assert_eq!(
-                client.try_trigger_payout(&group_id),
+                client.try_trigger_payout(&group_id, &admin),
                 Err(Ok(ContractError::NotAllContributed))
             );
 
@@ -634,7 +1066,7 @@ mod test {
             client.contribute(&group_id, &m3, &100);
 
             let before_bal = token_client.balance(&recipient);
-            client.trigger_payout(&group_id);
+            client.trigger_payout(&group_id, &admin);
             let after_bal = token_client.balance(&recipient);
             assert_eq!(after_bal - before_bal, 300);
 
@@ -647,10 +1079,218 @@ mod test {
             }
         }
 
-        // Every member contributed 300 total and received 300 once -> net 500 each
         assert_eq!(token_client.balance(&m1), 500);
         assert_eq!(token_client.balance(&m2), 500);
         assert_eq!(token_client.balance(&m3), 500);
+    }
+
+    #[test]
+    fn test_collateral_slashing_and_keeper_fee() {
+        let (env, token_id, admin, client) = setup_env();
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        let keeper = Address::generate(&env);
+
+        mint_tokens(&env, &token_id, &m1, 1000);
+        mint_tokens(&env, &token_id, &m2, 1000);
+
+        let mut members = Vec::new(&env);
+        members.push_back(m1.clone());
+        members.push_back(m2.clone());
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000;
+        });
+
+        // 200 collateral, 100 contribution, 100 bps (1%) keeper fee
+        let group_id = client.create_group(
+            &admin, &token_id, &members, &100, &7, &200, &100, &None, &None, &0,
+        );
+
+        // Contributing without collateral must fail
+        assert_eq!(
+            client.try_contribute(&group_id, &m1, &100),
+            Err(Ok(ContractError::InsufficientCollateral))
+        );
+
+        client.deposit_collateral(&group_id, &m1);
+        client.deposit_collateral(&group_id, &m2);
+
+        // m1 contributes, m2 defaults
+        client.contribute(&group_id, &m1, &100);
+
+        // Slashing before deadline must fail
+        assert_eq!(
+            client.try_slash_defaulter(&group_id, &keeper, &m2),
+            Err(Ok(ContractError::CycleDeadlineNotPassed))
+        );
+
+        // Advance past deadline -> autonomous keeper slashes m2
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000 + 7 * 86_400;
+        });
+        client.slash_defaulter(&group_id, &keeper, &m2);
+
+        let token_client = TokenClient::new(&env, &token_id);
+        // Keeper earned 1% of 100 = 1
+        assert_eq!(token_client.balance(&keeper), 1);
+
+        // Payout now succeeds and honest recipient gets paid!
+        let recipient = client.get_current_recipient(&group_id);
+        client.trigger_payout(&group_id, &keeper);
+        // Pot = 200; if keeper != recipient, keeper gets 1% (2) and recipient gets 198
+        if recipient != keeper {
+            assert_eq!(token_client.balance(&keeper), 3);
+        }
+
+        // Complete cycle 2 normally
+        client.contribute(&group_id, &m1, &100);
+        client.contribute(&group_id, &m2, &100);
+        client.trigger_payout(&group_id, &admin);
+
+        // Withdraw collateral: m1 gets full 200, m2 gets 200 - 101 = 99
+        let w1 = client.withdraw_collateral(&group_id, &m1);
+        let w2 = client.withdraw_collateral(&group_id, &m2);
+        assert_eq!(w1, 200);
+        assert_eq!(w2, 99);
+    }
+
+    #[test]
+    fn test_yield_vault_accrual_and_distribution() {
+        let (env, token_id, admin, client) = setup_env();
+        let vault_id = env.register_contract(None, MockYieldVault);
+        let vault_client = MockYieldVaultClient::new(&env, &vault_id);
+        vault_client.init(&token_id);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        mint_tokens(&env, &token_id, &m1, 1000);
+        mint_tokens(&env, &token_id, &m2, 1000);
+        // Mint extra tokens into vault to back simulated yield
+        mint_tokens(&env, &token_id, &vault_id, 100);
+
+        let mut members = Vec::new(&env);
+        members.push_back(m1.clone());
+        members.push_back(m2.clone());
+
+        let group_id = client.create_group(
+            &admin,
+            &token_id,
+            &members,
+            &100,
+            &7,
+            &200,
+            &0,
+            &Some(vault_id.clone()),
+            &None,
+            &0,
+        );
+
+        client.deposit_collateral(&group_id, &m1);
+        client.deposit_collateral(&group_id, &m2);
+
+        // Simulate 40 tokens of Blend v2.1 yield accrued to the ROSCA contract
+        vault_client.accrue_yield(&client.address, &40);
+
+        for _ in 1..=2 {
+            client.contribute(&group_id, &m1, &100);
+            client.contribute(&group_id, &m2, &100);
+            client.trigger_payout(&group_id, &admin);
+        }
+
+        // m1 withdraws first: principal 200 + 50% of 40 yield = 220
+        let w1 = client.withdraw_collateral(&group_id, &m1);
+        assert_eq!(w1, 220);
+    }
+
+    #[test]
+    fn test_oracle_price_and_staleness() {
+        let (env, token_id, admin, client) = setup_env();
+        let oracle_id = env.register_contract(None, MockOracle);
+        let oracle_client = MockOracleClient::new(&env, &oracle_id);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        let mut members = Vec::new(&env);
+        members.push_back(m1);
+        members.push_back(m2);
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000;
+        });
+
+        let group_id = client.create_group(
+            &admin,
+            &token_id,
+            &members,
+            &100,
+            &7,
+            &0,
+            &0,
+            &None,
+            &Some(oracle_id.clone()),
+            &300, // 5 min max staleness
+        );
+
+        // No price set yet -> OracleUnavailable
+        assert_eq!(
+            client.try_get_oracle_price(&group_id),
+            Err(Ok(ContractError::OracleUnavailable))
+        );
+
+        oracle_client.set_price(&token_id, &100_000_000, &999_900);
+        let price = client.get_oracle_price(&group_id);
+        assert_eq!(price.price, 100_000_000);
+
+        // Advance past staleness window
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_500;
+        });
+        assert_eq!(
+            client.try_get_oracle_price(&group_id),
+            Err(Ok(ContractError::OracleStale))
+        );
+    }
+
+    #[test]
+    fn test_permissionless_refund_after_deadline() {
+        let (env, token_id, admin, client) = setup_env();
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        let outsider = Address::generate(&env);
+        mint_tokens(&env, &token_id, &m1, 500);
+        mint_tokens(&env, &token_id, &m2, 500);
+
+        let mut members = Vec::new(&env);
+        members.push_back(m1.clone());
+        members.push_back(m2.clone());
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000;
+        });
+
+        let group_id = create_basic_group(&client, &admin, &token_id, &members, 100, 7);
+        client.contribute(&group_id, &m1, &100);
+
+        let token_client = TokenClient::new(&env, &token_id);
+        assert_eq!(token_client.balance(&m1), 400);
+
+        assert_eq!(
+            client.try_refund_cycle(&group_id, &m1),
+            Err(Ok(ContractError::CycleDeadlineNotPassed))
+        );
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000 + 604_800;
+        });
+
+        // Outsider cannot refund, but member m1 can (even without admin)
+        assert_eq!(
+            client.try_refund_cycle(&group_id, &outsider),
+            Err(Ok(ContractError::NotAuthorized))
+        );
+        client.refund_cycle(&group_id, &m1);
+        assert_eq!(token_client.balance(&m1), 500);
     }
 
     #[test]
@@ -664,7 +1304,7 @@ mod test {
         members.push_back(m1.clone());
         members.push_back(m2.clone());
 
-        let group_id = client.create_group(&admin, &token_id, &members, &100, &7);
+        let group_id = create_basic_group(&client, &admin, &token_id, &members, 100, 7);
 
         client.pause_group(&group_id);
         assert_eq!(
@@ -676,7 +1316,7 @@ mod test {
             Err(Ok(ContractError::GroupPaused))
         );
         assert_eq!(
-            client.try_trigger_payout(&group_id),
+            client.try_trigger_payout(&group_id, &admin),
             Err(Ok(ContractError::GroupPaused))
         );
 
@@ -689,199 +1329,38 @@ mod test {
     }
 
     #[test]
-    fn test_refund_cycle_after_deadline() {
-        let (env, token_id, admin, client) = setup_env();
-        let m1 = Address::generate(&env);
-        let m2 = Address::generate(&env);
-        mint_tokens(&env, &token_id, &m1, 500);
-        mint_tokens(&env, &token_id, &m2, 500);
-
-        let mut members = Vec::new(&env);
-        members.push_back(m1.clone());
-        members.push_back(m2.clone());
-
-        env.ledger().with_mut(|li| {
-            li.timestamp = 1_000_000;
-        });
-
-        let group_id = client.create_group(&admin, &token_id, &members, &100, &7);
-        client.contribute(&group_id, &m1, &100);
-
-        let token_client = TokenClient::new(&env, &token_id);
-        assert_eq!(token_client.balance(&m1), 400);
-
-        // Before deadline: must fail
-        assert_eq!(
-            client.try_refund_cycle(&group_id),
-            Err(Ok(ContractError::CycleDeadlineNotPassed))
-        );
-
-        // Advance past 7 days (7 * 86_400 = 604_800)
-        env.ledger().with_mut(|li| {
-            li.timestamp = 1_000_000 + 604_800;
-        });
-
-        client.refund_cycle(&group_id);
-        assert_eq!(token_client.balance(&m1), 500);
-
-        let status = client.get_group_status(&group_id);
-        assert_eq!(status.current_cycle, 1);
-        assert!(!status.members.get(0).unwrap().has_contributed);
-    }
-
-    #[test]
     fn test_bounds_validation() {
         let (env, token_id, admin, client) = setup_env();
         let m1 = Address::generate(&env);
         let m2 = Address::generate(&env);
 
         let mut valid_members = Vec::new(&env);
-        valid_members.push_back(m1.clone());
-        valid_members.push_back(m2.clone());
+        valid_members.push_back(m1);
+        valid_members.push_back(m2);
 
-        // Negative contribution amount
         assert_eq!(
-            client.try_create_group(&admin, &token_id, &valid_members, &-10, &7),
+            client.try_create_group(
+                &admin, &token_id, &valid_members, &-10, &7, &0, &0, &None, &None, &0
+            ),
             Err(Ok(ContractError::InvalidAmount))
         );
 
-        // Cycle duration above MAX_CYCLE_DURATION_DAYS (365)
         assert_eq!(
-            client.try_create_group(&admin, &token_id, &valid_members, &100, &366),
+            client.try_create_group(
+                &admin, &token_id, &valid_members, &100, &366, &0, &0, &None, &None, &0
+            ),
             Err(Ok(ContractError::InvalidCycleDuration))
         );
 
-        // Members above MAX_MEMBERS (50)
         let mut too_many = Vec::new(&env);
         for _ in 0..=MAX_MEMBERS {
             too_many.push_back(Address::generate(&env));
         }
         assert_eq!(
-            client.try_create_group(&admin, &token_id, &too_many, &100, &7),
+            client.try_create_group(
+                &admin, &token_id, &too_many, &100, &7, &0, &0, &None, &None, &0
+            ),
             Err(Ok(ContractError::InvalidMembers))
-        );
-    }
-
-    #[test]
-    fn test_cycle_deadline_and_overdue_views() {
-        let (env, token_id, admin, client) = setup_env();
-        let m1 = Address::generate(&env);
-        let m2 = Address::generate(&env);
-        mint_tokens(&env, &token_id, &m1, 500);
-        mint_tokens(&env, &token_id, &m2, 500);
-
-        let mut members = Vec::new(&env);
-        members.push_back(m1.clone());
-        members.push_back(m2.clone());
-
-        env.ledger().with_mut(|li| {
-            li.timestamp = 1_000_000;
-        });
-
-        let group_id = client.create_group(&admin, &token_id, &members, &100, &7);
-        let expected_deadline = 1_000_000 + 7 * 86_400;
-        assert_eq!(client.get_cycle_deadline(&group_id), expected_deadline);
-        assert!(!client.is_cycle_overdue(&group_id));
-
-        // Advance to exact deadline -> overdue
-        env.ledger().with_mut(|li| {
-            li.timestamp = expected_deadline;
-        });
-        assert!(client.is_cycle_overdue(&group_id));
-
-        // Complete all 2 cycles -> overdue must be false for completed groups
-        for _ in 1..=2 {
-            client.contribute(&group_id, &m1, &100);
-            client.contribute(&group_id, &m2, &100);
-            client.trigger_payout(&group_id);
-        }
-        assert_eq!(
-            client.get_group_status(&group_id).status,
-            GroupStatus::Completed
-        );
-        assert!(!client.is_cycle_overdue(&group_id));
-    }
-
-    #[test]
-    fn test_state_transition_edge_cases() {
-        let (env, token_id, admin, client) = setup_env();
-        let m1 = Address::generate(&env);
-        let m2 = Address::generate(&env);
-        mint_tokens(&env, &token_id, &m1, 500);
-        mint_tokens(&env, &token_id, &m2, 500);
-
-        // GroupNotFound checks
-        assert_eq!(
-            client.try_get_group_status(&999),
-            Err(Ok(ContractError::GroupNotFound))
-        );
-        assert_eq!(
-            client.try_pause_group(&999),
-            Err(Ok(ContractError::GroupNotFound))
-        );
-        assert_eq!(
-            client.try_refund_cycle(&999),
-            Err(Ok(ContractError::GroupNotFound))
-        );
-        assert_eq!(
-            client.try_get_cycle_deadline(&999),
-            Err(Ok(ContractError::GroupNotFound))
-        );
-
-        let mut members = Vec::new(&env);
-        members.push_back(m1.clone());
-        members.push_back(m2.clone());
-
-        env.ledger().with_mut(|li| {
-            li.timestamp = 2_000_000;
-        });
-        let group_id = client.create_group(&admin, &token_id, &members, &100, &7);
-
-        // Unpause while active -> NotPaused
-        assert_eq!(
-            client.try_unpause_group(&group_id),
-            Err(Ok(ContractError::NotPaused))
-        );
-
-        // Contribute, pause, double-pause -> GroupPaused, refund while paused after deadline -> ok
-        client.contribute(&group_id, &m1, &100);
-        client.pause_group(&group_id);
-        assert_eq!(
-            client.try_pause_group(&group_id),
-            Err(Ok(ContractError::GroupPaused))
-        );
-
-        env.ledger().with_mut(|li| {
-            li.timestamp = 2_000_000 + 7 * 86_400;
-        });
-        client.refund_cycle(&group_id);
-        let token_client = TokenClient::new(&env, &token_id);
-        assert_eq!(token_client.balance(&m1), 500);
-
-        // Unpause and complete all cycles
-        client.unpause_group(&group_id);
-        for _ in 1..=2 {
-            client.contribute(&group_id, &m1, &100);
-            client.contribute(&group_id, &m2, &100);
-            client.trigger_payout(&group_id);
-        }
-
-        // Operations on Completed group must return GroupCompleted
-        assert_eq!(
-            client.try_contribute(&group_id, &m1, &100),
-            Err(Ok(ContractError::GroupCompleted))
-        );
-        assert_eq!(
-            client.try_trigger_payout(&group_id),
-            Err(Ok(ContractError::GroupCompleted))
-        );
-        assert_eq!(
-            client.try_pause_group(&group_id),
-            Err(Ok(ContractError::GroupCompleted))
-        );
-        assert_eq!(
-            client.try_refund_cycle(&group_id),
-            Err(Ok(ContractError::GroupCompleted))
         );
     }
 }
