@@ -48,10 +48,12 @@ The `rosca` Soroban contract is the on-chain source of truth for group state. It
 
 ### Storage layout
 
-| Key            | Storage type | Value                              |
-| -------------- | ------------ | ---------------------------------- |
-| `GroupCounter` | Instance     | `u32` — auto-incrementing group ID |
-| `Group(id)`    | Persistent   | `Group` struct                     |
+| Key              | Storage type | Value                                    |
+| ---------------- | ------------ | ---------------------------------------- |
+| `GroupCounter`   | Instance     | `u32` — auto-incrementing group ID       |
+| `Group(id)`      | Persistent   | `Group` struct                           |
+| `YieldVault(id)` | Persistent   | Optional `Address` (Blend v2.1 adapter)  |
+| `Oracle(id)`     | Persistent   | Optional `Address` (Reflector/Pyth feed) |
 
 ### Data types
 
@@ -77,17 +79,22 @@ Member {
 
 ### Exported functions
 
-| Function                | Auth required | Description                                                      |
-| ----------------------- | ------------- | ---------------------------------------------------------------- |
-| `create_group`          | admin         | Creates a group, shuffles queue, emits `GroupCrtd`               |
-| `contribute`            | member        | Validates exact amount, transfers to escrow, emits `Contrib`/`AllCtrb` |
-| `trigger_payout`        | none          | Pays out pot to next recipient, advances cycle, emits `Payout`   |
-| `pause_group`           | admin         | Pauses an active group, emits `Paused`                           |
-| `unpause_group`         | admin         | Resumes a paused group and resets cycle timer, emits `Unpaused`  |
-| `refund_cycle`          | admin         | Refunds current cycle contributors after deadline passes         |
-| `get_current_recipient` | none          | Read-only: returns front of queue                                |
-| `get_group_status`      | none          | Read-only: returns full `Group` struct                           |
-| `list_group_count`      | none          | Read-only: returns total created groups                          |
+| Function                | Auth required   | Description                                                                   |
+| ----------------------- | --------------- | ----------------------------------------------------------------------------- |
+| `create_group`          | admin           | Creates a group with optional collateral, keeper fee, yield vault, and oracle |
+| `deposit_collateral`    | member          | Deposits required collateral (routes to `yield_vault` if configured)          |
+| `contribute`            | member          | Validates collateral + oracle freshness, transfers to escrow, emits `Contrib` |
+| `slash_defaulter`       | caller (any)    | Permissionless after deadline: slashes defaulter collateral + pays keeper fee |
+| `evict_defaulter`       | caller (any)    | Permissionless after deadline when collateral < contribution; prevents deadlock |
+| `trigger_payout`        | caller (any)    | Pays pot to next recipient (minus optional keeper fee), advances cycle        |
+| `withdraw_collateral`   | member          | Claims remaining collateral + proportional yield vault profit after completion|
+| `pause_group`           | admin           | Pauses an active group, emits `Paused`                                        |
+| `unpause_group`         | admin           | Resumes a paused group and resets cycle timer, emits `Unpaused`               |
+| `refund_cycle`          | member or admin | Refunds current cycle contributors after deadline passes                      |
+| `get_oracle_price`      | none            | Read-only: queries configured price oracle and checks staleness               |
+| `get_current_recipient` | none            | Read-only: returns front of queue                                             |
+| `get_group_status`      | none            | Read-only: returns full `Group` struct                                        |
+| `list_group_count`      | none            | Read-only: returns total created groups                                       |
 
 ### Recipient queue shuffle
 

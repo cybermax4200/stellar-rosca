@@ -47,7 +47,7 @@ Builds an unsigned Stellar/Soroban XDR transaction for client-side signing with 
 
 **Request body**
 
-`action`: `"create" | "contribute" | "payout" | "pause" | "unpause" | "refund"` plus action-specific parameters (`groupId`, `memberPublicKey`, `amount`, `callerPublicKey`, `adminPublicKey`, etc.).
+`action`: `"create" | "deposit_collateral" | "contribute" | "slash_defaulter" | "evict_defaulter" | "payout" | "withdraw_collateral" | "pause" | "unpause" | "refund"` plus action-specific parameters (`groupId`, `memberPublicKey`, `defaulterPublicKey`, `amount`, `callerPublicKey`, `adminPublicKey`, etc.).
 
 **Response `200`**
 
@@ -63,6 +63,50 @@ Builds an unsigned Stellar/Soroban XDR transaction for client-side signing with 
 ## POST /groups/submit
 
 Submits a wallet-signed XDR transaction to Soroban/Horizon and updates backend state for `action`: `"create" | "contribute" | "payout" | "pause" | "unpause" | "refund"`.
+
+---
+
+## GET /groups/:id/keeper-tasks
+
+Returns machine-readable keeper tasks (`payout` and overdue `slash_defaulter` opportunities) with estimated `keeperFeeBps` rewards for autonomous AI agents / Stellar CLI keepers.
+
+**Response `200`**
+
+```json
+{
+  "groupId": "a1b2c3d4-...",
+  "contractGroupId": 1,
+  "status": "active",
+  "currentCycle": 1,
+  "isOverdue": true,
+  "keeperFeeBps": 100,
+  "tasks": [
+    {
+      "action": "slash_defaulter",
+      "contractMethod": "slash_defaulter",
+      "groupId": "a1b2c3d4-...",
+      "contractGroupId": 1,
+      "defaulterPublicKey": "GMEMBER2...",
+      "estimatedReward": 100000,
+      "assetCode": "USDC"
+    }
+  ]
+}
+```
+
+---
+
+## POST /groups/sync-events
+
+Polls Soroban RPC `getEvents` for the configured `CONTRACT_ID` and reconciles on-chain `Paused`, `Unpaused`, and `Contrib` events into the backend store.
+
+---
+
+## POST /groups/:id/anchor-url
+
+Requests a SEP-24 interactive deposit or withdraw URL from a Stellar Anchor (`stellar.toml` discovery) for fiat on/off-ramps (`USDC`, `USDT0`, `EURC`, etc.).
+
+**Request body**: `{ "type": "deposit" | "withdraw", "account": "G...", "assetCode": "USDC", "amount": "50" }`
 
 ---
 

@@ -61,8 +61,10 @@ Known as _Chamas_ in Kenya, _Susus_ in West Africa, and _Tontines_ across the di
 - ✅ Per-cycle contribution tracking with duplicate prevention
 - ✅ Token escrow — funds held in contract until payout is triggered
 - ✅ Automated payout to next recipient when all members have contributed
-- ✅ Cycle advancement and group completion detection
-- ✅ On-chain events for every state change
+- ✅ Collateral protection (`deposit_collateral`, `slash_defaulter`, `evict_defaulter`, `withdraw_collateral`) to prevent early-recipient default and cycle deadlocks
+- ✅ Yield-bearing collateral adapter (`YieldVault` interface compatible with Blend v2.1) with proportional yield distribution on completion
+- ✅ Price oracle validation (`PriceOracle` interface compatible with Reflector / Pyth / RedStone) with staleness checks
+- ✅ Permissionless overdue refunds (`refund_cycle` by any member or admin) and keeper fee incentives (`keeper_fee_bps`) for AI agents / keepers
 
 ### Backend API
 
@@ -78,7 +80,9 @@ Known as _Chamas_ in Kenya, _Susus_ in West Africa, and _Tontines_ across the di
 - ✅ Group dashboard with live API data and demo fallback
 - ✅ Interactive circle creation and group detail / contribution / payout UI
 - ✅ Cycle progress visualization and transaction history
-- ✅ Freighter wallet integration (+ manual address view mode)
+- ✅ Multi-dollar settlement asset support (`USDC`, `USDT0`, `USDe`, `PYUSD`, `EURC`, `YLDS`, `XLM`)
+- ✅ Varial (ex-Freighter), Freighter, and MetaMask Stellar wallet integration (+ manual address view mode)
+- ✅ Collateral deposit, slash, eviction, and withdrawal actions on the group detail page
 
 ---
 
@@ -228,6 +232,8 @@ stellar-rosca/
 │   │   ├── contribution.js     # Contribution validation + tx submission
 │   │   ├── payout.js           # Cycle payout execution + queue rotation
 │   │   ├── soroban.js          # Soroban RPC client + XDR builders
+│   │   ├── indexer.js          # Soroban RPC getEvents state reconciler
+│   │   ├── anchor.js           # SEP-24 Stellar Anchor interactive URL helper
 │   │   ├── stellar.js          # Horizon client + multisig helpers
 │   │   ├── store.js            # Atomic JSON file store
 │   │   └── routes/
@@ -270,11 +276,16 @@ Creates a new ROSCA group and shuffles the recipient queue.
 ```rust
 pub fn create_group(
     env: Env,
-    admin: Address,       // group administrator
-    token: Address,       // token contract for contributions
+    admin: Address,
+    token: Address,
     members: Vec<Address>,
     contribution_amount: i128,
     cycle_duration_days: u32,
+    collateral_amount: i128,
+    keeper_fee_bps: u32,
+    yield_vault: Option<Address>,
+    oracle: Option<Address>,
+    oracle_max_staleness: u64,
 ) -> Result<u32, ContractError>
 ```
 
@@ -296,7 +307,18 @@ pub fn contribute(
 Verifies all members have contributed, transfers the full pot to the next recipient, and advances the cycle.
 
 ```rust
-pub fn trigger_payout(env: Env, group_id: u32) -> Result<(), ContractError>
+pub fn trigger_payout(env: Env, group_id: u32, caller: Address) -> Result<(), ContractError>
+```
+
+#### `deposit_collateral` / `slash_defaulter` / `evict_defaulter` / `withdraw_collateral`
+
+Collateral protection against defaults (with optional `keeper_fee_bps` rewards and `YieldVault` profit sharing).
+
+```rust
+pub fn deposit_collateral(env: Env, group_id: u32, member: Address) -> Result<(), ContractError>
+pub fn slash_defaulter(env: Env, group_id: u32, caller: Address, defaulter: Address) -> Result<(), ContractError>
+pub fn evict_defaulter(env: Env, group_id: u32, caller: Address, defaulter: Address) -> Result<(), ContractError>
+pub fn withdraw_collateral(env: Env, group_id: u32, member: Address) -> Result<i128, ContractError>
 ```
 
 #### `pause_group` / `unpause_group`
@@ -310,10 +332,10 @@ pub fn unpause_group(env: Env, group_id: u32) -> Result<(), ContractError>
 
 #### `refund_cycle`
 
-Admin-only safety valve that refunds all current-cycle contributors from escrow once `cycle_duration_days` has elapsed.
+Permissionless safety valve (any group member or admin) that refunds all current-cycle contributors from escrow once `cycle_duration_days` has elapsed.
 
 ```rust
-pub fn refund_cycle(env: Env, group_id: u32) -> Result<(), ContractError>
+pub fn refund_cycle(env: Env, group_id: u32, caller: Address) -> Result<(), ContractError>
 ```
 
 #### `get_current_recipient` / `get_group_status` / `list_group_count`
