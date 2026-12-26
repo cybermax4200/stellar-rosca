@@ -235,7 +235,7 @@ stellar-rosca/
 │   │   ├── indexer.js          # Soroban RPC getEvents state reconciler
 │   │   ├── anchor.js           # SEP-24 Stellar Anchor interactive URL helper
 │   │   ├── stellar.js          # Horizon client + multisig helpers
-│   │   ├── store.js            # Atomic JSON file store
+│   │   ├── store.js            # SQLite store (node:sqlite) with JSON fallback
 │   │   └── routes/
 │   │       └── groups.js       # REST route handlers
 │   ├── tests/
@@ -361,21 +361,37 @@ pub fn list_group_count(env: Env) -> u32
 | `7`  | `InvalidMembers`         | Fewer than 2 members provided                    |
 | `8`  | `DuplicateMember`        | Duplicate member address in group                |
 | `9`  | `InvalidCycleDuration`   | Cycle duration must be greater than `0` days     |
-| `10` | `GroupPaused`            | Operation blocked while group is paused          |
-| `11` | `CycleDeadlineNotPassed` | Refund attempted before cycle deadline elapsed   |
-| `12` | `NotPaused`              | Unpause attempted on a group that is not paused  |
+| `10` | `GroupPaused`                  | Operation blocked while group is paused             |
+| `11` | `CycleDeadlineNotPassed`       | Action attempted before cycle deadline elapsed      |
+| `12` | `NotPaused`                    | Unpause attempted on a group that is not paused     |
+| `13` | `InsufficientCollateral`       | Missing or exhausted collateral for action          |
+| `14` | `CollateralAlreadyDeposited`   | Member already deposited required collateral        |
+| `15` | `CollateralAlreadyWithdrawn`   | Member already withdrew collateral                  |
+| `16` | `GroupNotCompleted`            | Collateral withdrawal before group completion       |
+| `17` | `InvalidKeeperFee`             | Keeper fee exceeds `500` bps (5%)                   |
+| `18` | `NotAuthorized`                | Caller is not a member or admin                     |
+| `19` | `OracleNotConfigured`          | No price oracle configured for this group           |
+| `20` | `OracleUnavailable`            | Oracle returned no price for token                  |
+| `21` | `OracleStale`                  | Oracle price exceeded `oracle_max_staleness`        |
+| `22` | `CollateralSufficientForSlash` | Use `slash_defaulter` instead of evict/replace      |
+| `23` | `InvalidOraclePrice`           | Oracle returned a non-positive price                |
 
 ### Events
 
 | Topic                     | Data                         | Emitted when            |
 | ------------------------- | ---------------------------- | ----------------------- |
 | `(GroupCrtd, group_id)`   | `(admin, group_id)`          | Group created           |
-| `(Contrib, group_id)`     | `(member, cycle, amount)`    | Member contributes      |
-| `(AllCtrb, group_id)`     | `(group_id, cycle)`          | All members contributed |
-| `(Payout, group_id)`      | `(recipient, cycle, amount)` | Payout sent             |
-| `(Paused, group_id)`      | `group_id`                   | Group paused            |
-| `(Unpaused, group_id)`    | `group_id`                   | Group unpaused          |
-| `(Refunded, group_id)`    | `(group_id, cycle)`          | Cycle refunded          |
+| `(CollatDep, group_id)`   | `(member, amount)`                     | Collateral deposited         |
+| `(Contrib, group_id)`     | `(member, cycle, amount)`              | Member contributes           |
+| `(AllCtrb, group_id)`     | `(group_id, cycle)`                    | All members contributed      |
+| `(Slashed, group_id)`     | `(defaulter, caller, amount, fee)`     | Defaulter collateral slashed |
+| `(Evicted, group_id)`     | `(defaulter, caller, remaining_count)` | Defaulter evicted            |
+| `(Replaced, group_id)`    | `(defaulter, replacement)`             | Defaulter replaced           |
+| `(Payout, group_id)`      | `(recipient, cycle, amount)`           | Payout sent                  |
+| `(CollatWdr, group_id)`   | `(member, amount)`                     | Collateral + yield withdrawn |
+| `(Paused, group_id)`      | `group_id`                             | Group paused                 |
+| `(Unpaused, group_id)`    | `group_id`                             | Group unpaused               |
+| `(Refunded, group_id)`    | `(group_id, cycle)`                    | Cycle refunded               |
 
 ### Build and Deploy
 
@@ -410,7 +426,13 @@ Base URL: `http://localhost:3000/api` · All amounts in **stroops** (1 XLM = 10,
 | `GET`  | `/api/groups/:id/status` | ✅ Live | Get full group state & transactions      |
 | `POST` | `/api/groups/:id/payout` | ✅ Live | Trigger cycle payout                     |
 | `GET`  | `/api/groups/:id/members`| ✅ Live | List group members & cycle status        |
-| `POST` | `/api/groups/:id/members`| ✅ Live | Add member before cycle 1 starts         |
+| `POST` | `/api/groups/:id/members`      | ✅ Live | Add member before cycle 1 starts         |
+| `POST` | `/api/groups/:id/pause`        | ✅ Live | Pause active group (admin only)          |
+| `POST` | `/api/groups/:id/unpause`      | ✅ Live | Resume paused group (admin only)         |
+| `POST` | `/api/groups/:id/refund`       | ✅ Live | Refund overdue cycle (member or admin)   |
+| `GET`  | `/api/groups/:id/keeper-tasks` | ✅ Live | List payout/slash tasks for AI keepers   |
+| `POST` | `/api/groups/sync-events`      | ✅ Live | Sync Soroban `getEvents` into store      |
+| `POST` | `/api/groups/:id/anchor-url`   | ✅ Live | Request SEP-24 interactive anchor URL    |
 
 Full docs with typed request/response bodies and curl examples: [docs/api.md](docs/api.md)
 
@@ -449,7 +471,7 @@ cd backend && npm test
 cd contracts/rosca && cargo test
 ```
 
-Current: **19 passing backend tests** (5 suites) and **5 passing Soroban contract tests**.
+Current: **19+ passing backend tests** (5 suites), **12 passing Soroban contract tests**, and a live Testnet E2E script ([scripts/testnet-e2e.sh](scripts/testnet-e2e.sh)).
 
 ---
 
@@ -526,7 +548,8 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for full setup
 
 ### Phase 4 — Persistence
 
-- [ ] Replace file-backed JSON store with PostgreSQL or MongoDB
+- [x] SQLite persistence (`node:sqlite` with JSON fallback) and Soroban event indexer
+- [ ] Optional PostgreSQL / multi-region adapter for horizontal scaling
 - [x] Transaction history and audit log
 
 ### Phase 5 — Mainnet
@@ -549,7 +572,7 @@ To run a group today you interact via the API or frontend. No Rust or Solidity k
 Stellar testnet for development. Mainnet deployment is planned for Phase 5 after a security audit.
 
 **What happens if a member doesn't contribute?**
-The contract blocks `trigger_payout` until all members have contributed. Once `cycle_duration_days` has elapsed, the admin can call `refund_cycle` to return all current-cycle contributions from escrow back to the members who paid.
+The contract blocks `trigger_payout` until all members have contributed. Once `cycle_duration_days` has elapsed, any caller (or AI keeper) can call `slash_defaulter` to cover the missed contribution from the defaulter's collateral, `evict_defaulter` / `replace_defaulter` if their collateral is exhausted, or any member/admin can call `refund_cycle` to return current-cycle contributions from escrow.
 
 **Why is the recipient queue not truly random?**
 True randomness isn't available on-chain — every validator must reproduce the same result. The queue is shuffled using a deterministic LCG seeded from the ledger timestamp. A production deployment will use a verifiable randomness oracle.
