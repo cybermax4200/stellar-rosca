@@ -7,6 +7,7 @@ const {
   listGroups,
   getGroupStatus,
   getGroupMembers,
+  getKeeperTasks,
   addMember,
   pauseGroup,
   unpauseGroup,
@@ -14,6 +15,7 @@ const {
   preparePauseGroup,
   prepareUnpauseGroup,
   prepareRefundCycle,
+  store,
 } = require("../group");
 const {
   recordContribution,
@@ -171,7 +173,44 @@ router.post("/prepare", async (req, res) => {
     }
     if (action === "refund") {
       if (!groupId) return res.status(400).json({ error: "groupId is required." });
-      const prepared = await prepareRefundCycle(groupId, params.adminPublicKey);
+      const prepared = await prepareRefundCycle(groupId, params.callerPublicKey || params.adminPublicKey);
+      return res.json(prepared);
+    }
+    if (action === "deposit_collateral") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group || !group.contractGroupId) {
+        return res.status(400).json({ error: "On-chain contractGroupId is required." });
+      }
+      const prepared = await soroban.buildDepositCollateralTx({
+        contractGroupId: group.contractGroupId,
+        memberPublicKey: params.memberPublicKey,
+      });
+      return res.json(prepared);
+    }
+    if (action === "slash_defaulter") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group || !group.contractGroupId) {
+        return res.status(400).json({ error: "On-chain contractGroupId is required." });
+      }
+      const prepared = await soroban.buildSlashDefaulterTx({
+        contractGroupId: group.contractGroupId,
+        callerPublicKey: params.callerPublicKey,
+        defaulterPublicKey: params.defaulterPublicKey,
+      });
+      return res.json(prepared);
+    }
+    if (action === "withdraw_collateral") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group || !group.contractGroupId) {
+        return res.status(400).json({ error: "On-chain contractGroupId is required." });
+      }
+      const prepared = await soroban.buildWithdrawCollateralTx({
+        contractGroupId: group.contractGroupId,
+        memberPublicKey: params.memberPublicKey,
+      });
       return res.json(prepared);
     }
     return res.status(400).json({ error: `Unsupported action: ${action}` });
@@ -376,6 +415,19 @@ router.post("/:id/refund", async (req, res) => {
   try {
     const result = await refundCycle(req.params.id, req.body || {});
     res.json(result);
+  } catch (err) {
+    res.status(mapErrorStatus(err)).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /:id/keeper-tasks
+ * Returns machine-readable keeper tasks (payouts & overdue defaulter slashes) for AI agents.
+ */
+router.get("/:id/keeper-tasks", (req, res) => {
+  try {
+    const tasks = getKeeperTasks(req.params.id);
+    res.json(tasks);
   } catch (err) {
     res.status(mapErrorStatus(err)).json({ error: err.message });
   }

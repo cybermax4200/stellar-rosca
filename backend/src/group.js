@@ -39,6 +39,12 @@ function buildGroupRecord({
   memberPublicKeys,
   contributionAmount,
   cycleDays,
+  collateralAmount = 0,
+  keeperFeeBps = 0,
+  assetCode = "XLM",
+  tokenAddress = null,
+  yieldVault = null,
+  oracle = null,
   groupAccountPublicKey = null,
   contractGroupId = null,
   name = null,
@@ -50,6 +56,12 @@ function buildGroupRecord({
     admin: adminPublicKey,
     members: [...memberPublicKeys],
     contributionAmount,
+    collateralAmount,
+    keeperFeeBps,
+    assetCode,
+    tokenAddress,
+    yieldVault,
+    oracle,
     cycleDurationDays: cycleDays,
     currentCycle: 1,
     totalCycles: memberPublicKeys.length,
@@ -110,6 +122,12 @@ async function createGroupRecord({
   members,
   contributionAmount,
   cycleDurationDays,
+  collateralAmount = 0,
+  keeperFeeBps = 0,
+  assetCode = "XLM",
+  tokenAddress = null,
+  yieldVault = null,
+  oracle = null,
   contractGroupId = null,
   groupAccountPublicKey = null,
   name = null,
@@ -124,6 +142,12 @@ async function createGroupRecord({
     memberPublicKeys: members,
     contributionAmount,
     cycleDays: cycleDurationDays,
+    collateralAmount,
+    keeperFeeBps,
+    assetCode,
+    tokenAddress,
+    yieldVault,
+    oracle,
     groupAccountPublicKey,
     contractGroupId,
     name,
@@ -142,6 +166,11 @@ async function prepareCreateGroup({
   members,
   contributionAmount,
   cycleDurationDays,
+  collateralAmount = 0,
+  keeperFeeBps = 0,
+  yieldVault = null,
+  oracle = null,
+  oracleMaxStaleness = 0,
 }) {
   if (!adminPublicKey || !StrKey.isValidEd25519PublicKey(adminPublicKey)) {
     throw new Error("Invalid adminPublicKey.");
@@ -152,12 +181,22 @@ async function prepareCreateGroup({
     throw new Error("Soroban contract is not configured (missing CONTRACT_ID or SOROBAN_RPC_URL).");
   }
 
+  const resolvedToken = tokenAddress || process.env.NATIVE_TOKEN_CONTRACT_ID;
+  if (!resolvedToken) {
+    throw new Error("tokenAddress or NATIVE_TOKEN_CONTRACT_ID is required.");
+  }
+
   return soroban.buildCreateGroupTx({
     adminPublicKey,
-    tokenAddress: tokenAddress || process.env.NATIVE_TOKEN_CONTRACT_ID || process.env.CONTRACT_ID,
+    tokenAddress: resolvedToken,
     members,
     contributionAmount,
     cycleDurationDays,
+    collateralAmount,
+    keeperFeeBps,
+    yieldVault,
+    oracle,
+    oracleMaxStaleness,
   });
 }
 
@@ -565,6 +604,66 @@ async function refundCycle(groupId, options = {}) {
   };
 }
 
+/**
+ * Returns machine-readable keeper tasks for autonomous AI agents / Stellar CLI keepers.
+ */
+function getKeeperTasks(groupId) {
+  const group = store.getGroup(groupId);
+  if (!group) {
+    throw new Error(`Group not found: ${groupId}`);
+  }
+
+  const cycleContributions = Array.isArray(group.contributions?.[group.currentCycle])
+    ? group.contributions[group.currentCycle]
+    : [];
+  const deadlineMs = getCycleDeadlineMs(group);
+  const isOverdue = group.status === "active" && Date.now() >= deadlineMs;
+  const allContributed =
+    group.members.length > 0 &&
+    group.members.every((m) => cycleContributions.includes(m));
+  const keeperFeeBps = group.keeperFeeBps || 0;
+  const tasks = [];
+
+  if (group.status === "active" && allContributed) {
+    const pot = group.contributionAmount * group.members.length;
+    tasks.push({
+      action: "payout",
+      contractMethod: "trigger_payout",
+      groupId: group.id,
+      contractGroupId: group.contractGroupId || null,
+      estimatedReward: Math.floor((pot * keeperFeeBps) / 10_000),
+      assetCode: group.assetCode || "XLM",
+    });
+  }
+
+  if (isOverdue && !allContributed) {
+    const defaulters = group.members.filter((m) => !cycleContributions.includes(m));
+    for (const defaulter of defaulters) {
+      tasks.push({
+        action: "slash_defaulter",
+        contractMethod: "slash_defaulter",
+        groupId: group.id,
+        contractGroupId: group.contractGroupId || null,
+        defaulterPublicKey: defaulter,
+        estimatedReward: Math.floor(
+          (group.contributionAmount * keeperFeeBps) / 10_000,
+        ),
+        assetCode: group.assetCode || "XLM",
+      });
+    }
+  }
+
+  return {
+    groupId: group.id,
+    contractGroupId: group.contractGroupId || null,
+    status: group.status,
+    currentCycle: group.currentCycle,
+    isOverdue,
+    keeperFeeBps,
+    tasks,
+  };
+}
+
 module.exports = {
   createGroup,
   createGroupRecord,
@@ -572,6 +671,7 @@ module.exports = {
   listGroups,
   getGroupStatus,
   getGroupMembers,
+  getKeeperTasks,
   addMember,
   pauseGroup,
   unpauseGroup,

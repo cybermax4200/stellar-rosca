@@ -69,6 +69,11 @@ async function buildCreateGroupTx({
   members,
   contributionAmount,
   cycleDurationDays,
+  collateralAmount = 0,
+  keeperFeeBps = 0,
+  yieldVault = null,
+  oracle = null,
+  oracleMaxStaleness = 0,
 }) {
   const args = [
     new Address(adminPublicKey).toScVal(),
@@ -79,9 +84,56 @@ async function buildCreateGroupTx({
     ),
     nativeToScVal(BigInt(contributionAmount), { type: "i128" }),
     nativeToScVal(Number(cycleDurationDays), { type: "u32" }),
+    nativeToScVal(BigInt(collateralAmount), { type: "i128" }),
+    nativeToScVal(Number(keeperFeeBps), { type: "u32" }),
+    yieldVault
+      ? new Address(yieldVault).toScVal()
+      : nativeToScVal(null, { type: "void" }),
+    oracle
+      ? new Address(oracle).toScVal()
+      : nativeToScVal(null, { type: "void" }),
+    nativeToScVal(BigInt(oracleMaxStaleness), { type: "u64" }),
   ];
 
   return prepareContractCall(adminPublicKey, "create_group", args);
+}
+
+/**
+ * Builds and prepares an unsigned Soroban transaction for `deposit_collateral`.
+ */
+async function buildDepositCollateralTx({ contractGroupId, memberPublicKey }) {
+  const args = [
+    nativeToScVal(Number(contractGroupId), { type: "u32" }),
+    new Address(memberPublicKey).toScVal(),
+  ];
+  return prepareContractCall(memberPublicKey, "deposit_collateral", args);
+}
+
+/**
+ * Builds and prepares an unsigned Soroban transaction for `slash_defaulter`.
+ */
+async function buildSlashDefaulterTx({
+  contractGroupId,
+  callerPublicKey,
+  defaulterPublicKey,
+}) {
+  const args = [
+    nativeToScVal(Number(contractGroupId), { type: "u32" }),
+    new Address(callerPublicKey).toScVal(),
+    new Address(defaulterPublicKey).toScVal(),
+  ];
+  return prepareContractCall(callerPublicKey, "slash_defaulter", args);
+}
+
+/**
+ * Builds and prepares an unsigned Soroban transaction for `withdraw_collateral`.
+ */
+async function buildWithdrawCollateralTx({ contractGroupId, memberPublicKey }) {
+  const args = [
+    nativeToScVal(Number(contractGroupId), { type: "u32" }),
+    new Address(memberPublicKey).toScVal(),
+  ];
+  return prepareContractCall(memberPublicKey, "withdraw_collateral", args);
 }
 
 /**
@@ -105,7 +157,10 @@ async function buildContributeTx({
  * Builds and prepares an unsigned Soroban transaction for `trigger_payout`.
  */
 async function buildTriggerPayoutTx({ contractGroupId, callerPublicKey }) {
-  const args = [nativeToScVal(Number(contractGroupId), { type: "u32" })];
+  const args = [
+    nativeToScVal(Number(contractGroupId), { type: "u32" }),
+    new Address(callerPublicKey).toScVal(),
+  ];
   return prepareContractCall(callerPublicKey, "trigger_payout", args);
 }
 
@@ -128,9 +183,13 @@ async function buildUnpauseGroupTx({ contractGroupId, adminPublicKey }) {
 /**
  * Builds and prepares an unsigned Soroban transaction for `refund_cycle`.
  */
-async function buildRefundCycleTx({ contractGroupId, adminPublicKey }) {
-  const args = [nativeToScVal(Number(contractGroupId), { type: "u32" })];
-  return prepareContractCall(adminPublicKey, "refund_cycle", args);
+async function buildRefundCycleTx({ contractGroupId, callerPublicKey, adminPublicKey }) {
+  const caller = callerPublicKey || adminPublicKey;
+  const args = [
+    nativeToScVal(Number(contractGroupId), { type: "u32" }),
+    new Address(caller).toScVal(),
+  ];
+  return prepareContractCall(caller, "refund_cycle", args);
 }
 
 /**
@@ -242,8 +301,11 @@ module.exports = {
   getSorobanServer,
   getNetworkPassphrase,
   buildCreateGroupTx,
+  buildDepositCollateralTx,
   buildContributeTx,
+  buildSlashDefaulterTx,
   buildTriggerPayoutTx,
+  buildWithdrawCollateralTx,
   buildPauseGroupTx,
   buildUnpauseGroupTx,
   buildRefundCycleTx,
