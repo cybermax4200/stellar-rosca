@@ -87,6 +87,33 @@ export default function GroupDetail() {
     }
   }
 
+  async function handlePreparedWalletAction(actionName, extraParams, successLabel) {
+    if (!publicKey || !group) return;
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      const prepared = await prepareTx({
+        action: actionName,
+        groupId: group.id,
+        ...extraParams,
+      });
+      const signedXdr = await signXdr(prepared.xdr, prepared.networkPassphrase);
+      const res = await submitSignedTx({
+        action: actionName,
+        groupId: group.id,
+        ...extraParams,
+        signedXdr,
+      });
+      setActionMsg(`${successLabel} Tx: ${res.txHash || 'submitted'}`);
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function handleCopyId() {
     if (!group || typeof navigator === 'undefined' || !navigator.clipboard) return;
     navigator.clipboard.writeText(group.id);
@@ -161,6 +188,33 @@ export default function GroupDetail() {
       });
       setMemberSecret('');
       setActionMsg(`Contribution recorded! Tx: ${res.txHash}`);
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePreparedWalletAction(actionName, extraParams, successLabel) {
+    if (!publicKey || !group) return;
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      const prepared = await prepareTx({
+        action: actionName,
+        groupId: group.id,
+        ...extraParams,
+      });
+      const signedXdr = await signXdr(prepared.xdr, prepared.networkPassphrase);
+      const res = await submitSignedTx({
+        action: actionName,
+        groupId: group.id,
+        ...extraParams,
+        signedXdr,
+      });
+      setActionMsg(`${successLabel} Tx: ${res.txHash || 'submitted'}`);
       await loadGroup();
     } catch (err) {
       setError(err.message);
@@ -254,6 +308,33 @@ export default function GroupDetail() {
           `Payout of ${formatStroopsToXlm(res.amount)} XLM sent to ${shortenAddress(res.recipient)}!`,
         );
       }
+      await loadGroup();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePreparedWalletAction(actionName, extraParams, successLabel) {
+    if (!publicKey || !group) return;
+    setBusy(true);
+    setError('');
+    setActionMsg('');
+    try {
+      const prepared = await prepareTx({
+        action: actionName,
+        groupId: group.id,
+        ...extraParams,
+      });
+      const signedXdr = await signXdr(prepared.xdr, prepared.networkPassphrase);
+      const res = await submitSignedTx({
+        action: actionName,
+        groupId: group.id,
+        ...extraParams,
+        signedXdr,
+      });
+      setActionMsg(`${successLabel} Tx: ${res.txHash || 'submitted'}`);
       await loadGroup();
     } catch (err) {
       setError(err.message);
@@ -447,6 +528,57 @@ export default function GroupDetail() {
             </button>
           </div>
 
+          {walletMode === 'freighter' && publicKey && group.contractGroupId && (
+            <div className="flex flex-wrap gap-2 pt-2">
+              <button
+                onClick={() =>
+                  handlePreparedWalletAction(
+                    'deposit_collateral',
+                    { memberPublicKey: publicKey },
+                    'Collateral deposited!',
+                  )
+                }
+                disabled={busy}
+                className="bg-amber-600 text-white px-4 py-2 rounded-lg text-xs font-semibold hover:bg-amber-700 transition disabled:opacity-40"
+              >
+                Deposit Collateral
+              </button>
+              {group.isCycleOverdue &&
+                group.members
+                  .filter((m) => !group.contributedThisCycle.includes(m))
+                  .map((defaulter) => (
+                    <div key={defaulter} className="flex gap-1.5">
+                      <button
+                        onClick={() =>
+                          handlePreparedWalletAction(
+                            'slash_defaulter',
+                            { callerPublicKey: publicKey, defaulterPublicKey: defaulter },
+                            `Slashed ${shortenAddress(defaulter)}!`,
+                          )
+                        }
+                        disabled={busy}
+                        className="bg-rose-600 text-white px-3 py-2 rounded-lg text-xs font-semibold hover:bg-rose-700 transition disabled:opacity-40"
+                      >
+                        Slash {shortenAddress(defaulter)}
+                      </button>
+                      <button
+                        onClick={() =>
+                          handlePreparedWalletAction(
+                            'evict_defaulter',
+                            { callerPublicKey: publicKey, defaulterPublicKey: defaulter },
+                            `Evicted ${shortenAddress(defaulter)}!`,
+                          )
+                        }
+                        disabled={busy}
+                        className="bg-gray-800 text-white px-3 py-2 rounded-lg text-xs font-semibold hover:bg-gray-900 transition disabled:opacity-40"
+                      >
+                        Evict {shortenAddress(defaulter)}
+                      </button>
+                    </div>
+                  ))}
+            </div>
+          )}
+
           <div className="pt-4 border-t border-gray-100 grid grid-cols-1 md:grid-cols-2 gap-4">
             {walletMode === 'freighter' && publicKey && (
               <div className="p-4 rounded-lg bg-indigo-50 border border-indigo-100">
@@ -488,6 +620,33 @@ export default function GroupDetail() {
               </div>
             </form>
           </div>
+        </div>
+      )}
+
+      {/* Completed Group Collateral Withdrawal */}
+      {group.status === 'completed' && walletMode === 'freighter' && publicKey && group.contractGroupId && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-5 flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-emerald-900">
+              Circle Completed — Withdraw Collateral &amp; Yield
+            </h2>
+            <p className="text-xs text-emerald-700">
+              Claim your remaining collateral plus any accrued yield vault returns.
+            </p>
+          </div>
+          <button
+            onClick={() =>
+              handlePreparedWalletAction(
+                'withdraw_collateral',
+                { memberPublicKey: publicKey },
+                'Collateral withdrawn!',
+              )
+            }
+            disabled={busy}
+            className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-semibold hover:bg-emerald-700 transition disabled:opacity-40"
+          >
+            Withdraw Collateral
+          </button>
         </div>
       )}
 

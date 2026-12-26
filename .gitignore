@@ -37,3 +37,6 @@ Thumbs.db
 
 # Backend persistence data
 backend/data/
+
+# Soroban test snapshots
+contracts/rosca/test_snapshots/
