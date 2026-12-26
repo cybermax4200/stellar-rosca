@@ -1,7 +1,7 @@
 #![no_std]
 use soroban_sdk::{
     contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, token,
-    Address, Env, Vec,
+    Address, Bytes, Env, Vec,
 };
 
 // ── Storage TTL Constants ────────────────────────────────────────────────────
@@ -50,6 +50,7 @@ pub enum DataKey {
     Group(u32),
     YieldVault(u32),
     Oracle(u32),
+    Reputation(Address),
 }
 
 // ── Domain types ─────────────────────────────────────────────────────────────
@@ -60,6 +61,13 @@ pub enum GroupStatus {
     Active,
     Completed,
     Paused,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberReputation {
+    pub completed_cycles: u32,
+    pub defaults: u32,
 }
 
 #[contracttype]
@@ -224,6 +232,26 @@ fn save_optional_addr(env: &Env, key: &DataKey, addr: &Option<Address>) {
     }
 }
 
+fn record_reputation_delta(env: &Env, member: &Address, completed_delta: u32, default_delta: u32) {
+    let key = DataKey::Reputation(member.clone());
+    let mut rep: MemberReputation = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or(MemberReputation {
+            completed_cycles: 0,
+            defaults: 0,
+        });
+    rep.completed_cycles = rep.completed_cycles.saturating_add(completed_delta);
+    rep.defaults = rep.defaults.saturating_add(default_delta);
+    env.storage().persistent().set(&key, &rep);
+    env.storage().persistent().extend_ttl(
+        &key,
+        PERSISTENT_LIFETIME_THRESHOLD,
+        PERSISTENT_BUMP_AMOUNT,
+    );
+}
+
 fn withdraw_from_vault_or_escrow(
     env: &Env,
     group_id: u32,
@@ -321,18 +349,29 @@ impl RoscaContract {
             });
         }
 
-        // Shuffle recipient queue mixing ledger timestamp and sequence entropy.
+        // Shuffle recipient queue using SHA-256 over ledger timestamp, sequence, and group_id.
         let mut queue: Vec<Address> = Vec::new(&env);
         for addr in members.iter() {
             queue.push_back(addr.clone());
         }
         let len = queue.len();
         if len > 1 {
-            let mut seed = env
-                .ledger()
-                .timestamp()
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(env.ledger().sequence() as u64);
+            let mut entropy = Bytes::new(&env);
+            entropy.append(&Bytes::from_slice(&env, &group_id.to_be_bytes()));
+            entropy.append(&Bytes::from_slice(&env, &env.ledger().timestamp().to_be_bytes()));
+            entropy.append(&Bytes::from_slice(&env, &env.ledger().sequence().to_be_bytes()));
+            let digest = env.crypto().sha256(&entropy);
+            let hash_bytes = digest.to_array();
+            let mut seed = u64::from_be_bytes([
+                hash_bytes[0],
+                hash_bytes[1],
+                hash_bytes[2],
+                hash_bytes[3],
+                hash_bytes[4],
+                hash_bytes[5],
+                hash_bytes[6],
+                hash_bytes[7],
+            ]);
             for i in (1..len).rev() {
                 seed = seed
                     .wrapping_mul(6364136223846793005)
@@ -548,6 +587,7 @@ impl RoscaContract {
         group.members.set(idx, m);
 
         save_group(&env, group_id, &group);
+        record_reputation_delta(&env, &defaulter, 0, 1);
 
         env.events().publish(
             (symbol_short!("Slashed"), group_id),
@@ -626,10 +666,99 @@ impl RoscaContract {
         }
 
         save_group(&env, group_id, &group);
+        record_reputation_delta(&env, &defaulter, 0, 1);
 
         env.events().publish(
             (symbol_short!("Evicted"), group_id),
             (defaulter, caller, group.members.len()),
+        );
+
+        Ok(())
+    }
+
+    /// Replaces a defaulting member (whose collateral is exhausted) with a new member
+    /// who deposits required collateral and takes over their remaining slot.
+    pub fn replace_defaulter(
+        env: Env,
+        group_id: u32,
+        defaulter: Address,
+        replacement: Address,
+    ) -> Result<(), ContractError> {
+        replacement.require_auth();
+
+        let mut group = load_group(&env, group_id)?;
+        group.admin.require_auth();
+
+        if group.status == GroupStatus::Completed {
+            return Err(ContractError::GroupCompleted);
+        }
+        if group.status == GroupStatus::Paused {
+            return Err(ContractError::GroupPaused);
+        }
+
+        let deadline = compute_cycle_deadline(&group);
+        if env.ledger().timestamp() < deadline {
+            return Err(ContractError::CycleDeadlineNotPassed);
+        }
+
+        if group.members.iter().any(|m| m.address == replacement) {
+            return Err(ContractError::DuplicateMember);
+        }
+
+        let idx = find_member_index(&group, &defaulter)?;
+        let old_member = group.members.get(idx).unwrap();
+        if old_member.has_contributed {
+            return Err(ContractError::AlreadyContributed);
+        }
+        let available = old_member.collateral_deposited - old_member.collateral_slashed;
+        if available >= group.contribution_amount {
+            return Err(ContractError::CollateralSufficientForSlash);
+        }
+
+        let contract_addr = env.current_contract_address();
+        let token_client = token::Client::new(&env, &group.token);
+        if group.collateral_amount > 0 {
+            token_client.transfer(&replacement, &contract_addr, &group.collateral_amount);
+            if let Some(vault_addr) = load_optional_addr(&env, &DataKey::YieldVault(group_id)) {
+                token_client.approve(
+                    &contract_addr,
+                    &vault_addr,
+                    &group.collateral_amount,
+                    &(env.ledger().sequence() + 100),
+                );
+                let vault = YieldVaultClient::new(&env, &vault_addr);
+                vault.deposit(&contract_addr, &group.collateral_amount);
+                group.total_vault_principal = group
+                    .total_vault_principal
+                    .checked_add(group.collateral_amount)
+                    .ok_or(ContractError::InvalidAmount)?;
+            }
+        }
+
+        group.members.set(
+            idx,
+            Member {
+                address: replacement.clone(),
+                has_contributed: false,
+                has_received: old_member.has_received,
+                collateral_deposited: group.collateral_amount,
+                collateral_slashed: 0,
+                collateral_withdrawn: false,
+            },
+        );
+
+        for i in 0..group.recipient_queue.len() {
+            if group.recipient_queue.get(i).unwrap() == defaulter {
+                group.recipient_queue.set(i, replacement.clone());
+            }
+        }
+
+        save_group(&env, group_id, &group);
+        record_reputation_delta(&env, &defaulter, 0, 1);
+
+        env.events().publish(
+            (symbol_short!("Replaced"), group_id),
+            (defaulter, replacement),
         );
 
         Ok(())
@@ -776,6 +905,7 @@ impl RoscaContract {
         m.collateral_withdrawn = true;
         group.members.set(idx, m);
         save_group(&env, group_id, &group);
+        record_reputation_delta(&env, &member, group.total_cycles, 0);
 
         env.events().publish(
             (symbol_short!("CollatWdr"), group_id),
@@ -904,6 +1034,18 @@ impl RoscaContract {
     /// Returns the full state of a ROSCA group.
     pub fn get_group_status(env: Env, group_id: u32) -> Result<Group, ContractError> {
         load_group(&env, group_id)
+    }
+
+    /// Returns a member's on-chain ROSCA reputation (completed cycles and defaults).
+    pub fn get_member_reputation(env: Env, member: Address) -> MemberReputation {
+        let key = DataKey::Reputation(member);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(MemberReputation {
+                completed_cycles: 0,
+                defaults: 0,
+            })
     }
 
     /// Returns the total number of groups created.
@@ -1574,5 +1716,71 @@ mod test {
             client.try_contribute(&group_id, &m2, &100),
             Err(Ok(ContractError::OracleStale))
         );
+    }
+
+    #[test]
+    fn test_replace_defaulter_and_reputation() {
+        let (env, token_id, admin, client) = setup_env();
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        let m3 = Address::generate(&env);
+        let replacement = Address::generate(&env);
+        let keeper = Address::generate(&env);
+
+        mint_tokens(&env, &token_id, &m1, 1000);
+        mint_tokens(&env, &token_id, &m2, 1000);
+        mint_tokens(&env, &token_id, &m3, 1000);
+        mint_tokens(&env, &token_id, &replacement, 1000);
+
+        let mut members = Vec::new(&env);
+        members.push_back(m1.clone());
+        members.push_back(m2.clone());
+        members.push_back(m3.clone());
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000;
+        });
+
+        let group_id = client.create_group(
+            &admin, &token_id, &members, &100, &7, &100, &0, &None, &None, &0,
+        );
+        client.deposit_collateral(&group_id, &m1);
+        client.deposit_collateral(&group_id, &m2);
+        client.deposit_collateral(&group_id, &m3);
+
+        // Cycle 1: m3 defaults -> slashed (collateral now 0)
+        client.contribute(&group_id, &m1, &100);
+        client.contribute(&group_id, &m2, &100);
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000 + 7 * 86_400;
+        });
+        client.slash_defaulter(&group_id, &keeper, &m3);
+        client.trigger_payout(&group_id, &admin);
+
+        // Cycle 2: m3 defaults again -> replaced by `replacement`
+        client.contribute(&group_id, &m1, &100);
+        client.contribute(&group_id, &m2, &100);
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000 + 14 * 86_400;
+        });
+        client.replace_defaulter(&group_id, &m3, &replacement);
+        client.contribute(&group_id, &replacement, &100);
+        client.trigger_payout(&group_id, &admin);
+
+        // Cycle 3
+        client.contribute(&group_id, &m1, &100);
+        client.contribute(&group_id, &m2, &100);
+        client.contribute(&group_id, &replacement, &100);
+        client.trigger_payout(&group_id, &admin);
+
+        assert_eq!(client.get_group_status(&group_id).status, GroupStatus::Completed);
+        assert_eq!(client.withdraw_collateral(&group_id, &m1), 100);
+        assert_eq!(client.withdraw_collateral(&group_id, &replacement), 100);
+
+        let rep_m3 = client.get_member_reputation(&m3);
+        assert_eq!(rep_m3.defaults, 2);
+        let rep_m1 = client.get_member_reputation(&m1);
+        assert_eq!(rep_m1.completed_cycles, 3);
+        assert_eq!(rep_m1.defaults, 0);
     }
 }
