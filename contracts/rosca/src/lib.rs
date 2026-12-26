@@ -119,6 +119,8 @@ pub enum ContractError {
     OracleNotConfigured = 19,
     OracleUnavailable = 20,
     OracleStale = 21,
+    CollateralSufficientForSlash = 22,
+    InvalidOraclePrice = 23,
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -174,6 +176,29 @@ fn is_member_or_admin(group: &Group, caller: &Address) -> bool {
         return true;
     }
     group.members.iter().any(|m| &m.address == caller)
+}
+
+fn verify_oracle_if_configured(
+    env: &Env,
+    group_id: u32,
+    group: &Group,
+) -> Result<(), ContractError> {
+    if let Some(oracle_addr) = load_optional_addr(env, &DataKey::Oracle(group_id)) {
+        let oracle = PriceOracleClient::new(env, &oracle_addr);
+        let price_data = oracle
+            .lastprice(&group.token)
+            .ok_or(ContractError::OracleUnavailable)?;
+        if price_data.price <= 0 {
+            return Err(ContractError::InvalidOraclePrice);
+        }
+        if group.oracle_max_staleness > 0 {
+            let now = env.ledger().timestamp();
+            if now.saturating_sub(price_data.timestamp) > group.oracle_max_staleness {
+                return Err(ContractError::OracleStale);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn load_optional_addr(env: &Env, key: &DataKey) -> Option<Address> {
@@ -436,6 +461,8 @@ impl RoscaContract {
             return Err(ContractError::InsufficientCollateral);
         }
 
+        verify_oracle_if_configured(&env, group_id, &group)?;
+
         // Transfer tokens from member to this contract (acts as escrow)
         let token_client = token::Client::new(&env, &group.token);
         token_client.transfer(&member, &env.current_contract_address(), &amount);
@@ -525,6 +552,84 @@ impl RoscaContract {
         env.events().publish(
             (symbol_short!("Slashed"), group_id),
             (defaulter, caller, group.contribution_amount, keeper_fee),
+        );
+
+        Ok(())
+    }
+
+    /// Evicts a defaulting member after the cycle deadline when their remaining collateral
+    /// is below `contribution_amount`, preventing permanent group deadlock.
+    pub fn evict_defaulter(
+        env: Env,
+        group_id: u32,
+        caller: Address,
+        defaulter: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+
+        let mut group = load_group(&env, group_id)?;
+        if group.status == GroupStatus::Completed {
+            return Err(ContractError::GroupCompleted);
+        }
+        if group.status == GroupStatus::Paused {
+            return Err(ContractError::GroupPaused);
+        }
+
+        let deadline = compute_cycle_deadline(&group);
+        if env.ledger().timestamp() < deadline {
+            return Err(ContractError::CycleDeadlineNotPassed);
+        }
+
+        let idx = find_member_index(&group, &defaulter)?;
+        let m = group.members.get(idx).unwrap();
+        if m.has_contributed {
+            return Err(ContractError::AlreadyContributed);
+        }
+        let available = m.collateral_deposited - m.collateral_slashed;
+        if available >= group.contribution_amount {
+            return Err(ContractError::CollateralSufficientForSlash);
+        }
+
+        // Remove defaulter from members and recipient_queue
+        let mut new_members: Vec<Member> = Vec::new(&env);
+        for member in group.members.iter() {
+            if member.address != defaulter {
+                new_members.push_back(member);
+            }
+        }
+        group.members = new_members;
+
+        let mut new_queue: Vec<Address> = Vec::new(&env);
+        for addr in group.recipient_queue.iter() {
+            if addr != defaulter {
+                new_queue.push_back(addr);
+            }
+        }
+        group.recipient_queue = new_queue;
+        group.total_cycles = group.members.len();
+
+        // If fewer than 2 members remain or all cycles are now complete, refund current cycle
+        // contributions and complete the group so remaining members can withdraw collateral.
+        if group.members.len() < 2 || group.current_cycle > group.total_cycles {
+            let token_client = token::Client::new(&env, &group.token);
+            let contract_addr = env.current_contract_address();
+            let mut reset_members: Vec<Member> = Vec::new(&env);
+            for mut rem in group.members.iter() {
+                if rem.has_contributed {
+                    token_client.transfer(&contract_addr, &rem.address, &group.contribution_amount);
+                    rem.has_contributed = false;
+                }
+                reset_members.push_back(rem);
+            }
+            group.members = reset_members;
+            group.status = GroupStatus::Completed;
+        }
+
+        save_group(&env, group_id, &group);
+
+        env.events().publish(
+            (symbol_short!("Evicted"), group_id),
+            (defaulter, caller, group.members.len()),
         );
 
         Ok(())
@@ -1361,6 +1466,113 @@ mod test {
                 &admin, &token_id, &too_many, &100, &7, &0, &0, &None, &None, &0
             ),
             Err(Ok(ContractError::InvalidMembers))
+        );
+    }
+
+    #[test]
+    fn test_evict_defaulter_prevents_deadlock() {
+        let (env, token_id, admin, client) = setup_env();
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        let m3 = Address::generate(&env);
+        let keeper = Address::generate(&env);
+
+        mint_tokens(&env, &token_id, &m1, 1000);
+        mint_tokens(&env, &token_id, &m2, 1000);
+        mint_tokens(&env, &token_id, &m3, 1000);
+
+        let mut members = Vec::new(&env);
+        members.push_back(m1.clone());
+        members.push_back(m2.clone());
+        members.push_back(m3.clone());
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000;
+        });
+
+        // Collateral = 100 (covers 1 default, not 2)
+        let group_id = client.create_group(
+            &admin, &token_id, &members, &100, &7, &100, &0, &None, &None, &0,
+        );
+        client.deposit_collateral(&group_id, &m1);
+        client.deposit_collateral(&group_id, &m2);
+        client.deposit_collateral(&group_id, &m3);
+
+        // Cycle 1: m3 defaults, gets slashed (collateral now 0)
+        client.contribute(&group_id, &m1, &100);
+        client.contribute(&group_id, &m2, &100);
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000 + 7 * 86_400;
+        });
+        client.slash_defaulter(&group_id, &keeper, &m3);
+        client.trigger_payout(&group_id, &admin);
+
+        // Cycle 2: m3 defaults again; insufficient collateral to slash -> evict!
+        client.contribute(&group_id, &m1, &100);
+        client.contribute(&group_id, &m2, &100);
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000 + 14 * 86_400;
+        });
+        assert_eq!(
+            client.try_slash_defaulter(&group_id, &keeper, &m3),
+            Err(Ok(ContractError::InsufficientCollateral))
+        );
+        client.evict_defaulter(&group_id, &keeper, &m3);
+
+        // Cycle 2 can now pay out to remaining recipient, and group completes
+        client.trigger_payout(&group_id, &admin);
+        let status = client.get_group_status(&group_id);
+        assert_eq!(status.status, GroupStatus::Completed);
+        assert_eq!(status.members.len(), 2);
+
+        // Honest members withdraw their full 100 collateral
+        assert_eq!(client.withdraw_collateral(&group_id, &m1), 100);
+        assert_eq!(client.withdraw_collateral(&group_id, &m2), 100);
+    }
+
+    #[test]
+    fn test_active_oracle_check_on_contribute() {
+        let (env, token_id, admin, client) = setup_env();
+        let oracle_id = env.register_contract(None, MockOracle);
+        let oracle_client = MockOracleClient::new(&env, &oracle_id);
+
+        let m1 = Address::generate(&env);
+        let m2 = Address::generate(&env);
+        mint_tokens(&env, &token_id, &m1, 500);
+        mint_tokens(&env, &token_id, &m2, 500);
+
+        let mut members = Vec::new(&env);
+        members.push_back(m1.clone());
+        members.push_back(m2.clone());
+
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_000;
+        });
+
+        let group_id = client.create_group(
+            &admin,
+            &token_id,
+            &members,
+            &100,
+            &7,
+            &0,
+            &0,
+            &None,
+            &Some(oracle_id),
+            &300,
+        );
+
+        // Fresh positive price -> contribute succeeds
+        oracle_client.set_price(&token_id, &100_000_000, &999_900);
+        client.contribute(&group_id, &m1, &100);
+
+        // Stale price -> m2 contribute fails with OracleStale
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000_500;
+        });
+        assert_eq!(
+            client.try_contribute(&group_id, &m2, &100),
+            Err(Ok(ContractError::OracleStale))
         );
     }
 }
