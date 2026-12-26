@@ -4,7 +4,7 @@ const store = require("./store");
 
 /**
  * Polls Soroban RPC `getEvents` for the configured ROSCA contract and reconciles
- * on-chain events into the local store so off-chain views stay in sync with chain truth.
+ * on-chain events into SQLite so backend state stays aligned with chain truth.
  */
 async function syncContractEvents({ startLedger, limit = 100 } = {}) {
   if (!soroban.isContractConfigured()) {
@@ -62,6 +62,57 @@ async function syncContractEvents({ startLedger, limit = 100 } = {}) {
           store.saveGroup(group);
           applied += 1;
         }
+      } else if (eventName === "Slashed" && Array.isArray(value)) {
+        const [defaulter] = value;
+        const cycle = group.currentCycle;
+        if (!group.contributions) group.contributions = {};
+        if (!Array.isArray(group.contributions[cycle])) {
+          group.contributions[cycle] = [];
+        }
+        if (!group.contributions[cycle].includes(defaulter)) {
+          group.contributions[cycle].push(defaulter);
+          store.saveGroup(group);
+          applied += 1;
+        }
+      } else if (eventName === "Payout" && Array.isArray(value)) {
+        const [recipient] = value;
+        if (!Array.isArray(group.receivedMembers)) group.receivedMembers = [];
+        if (!group.receivedMembers.includes(recipient)) {
+          group.receivedMembers.push(recipient);
+        }
+        group.recipientQueue = (group.recipientQueue || []).slice(1);
+        group.currentCycle += 1;
+        if (
+          group.currentCycle > (group.totalCycles || group.members.length) ||
+          group.recipientQueue.length === 0
+        ) {
+          group.status = "completed";
+        }
+        store.saveGroup(group);
+        applied += 1;
+      } else if (eventName === "Refunded") {
+        if (!group.contributions) group.contributions = {};
+        group.contributions[group.currentCycle] = [];
+        store.saveGroup(group);
+        applied += 1;
+      } else if (eventName === "Evicted" && Array.isArray(value)) {
+        const [defaulter] = value;
+        group.members = (group.members || []).filter((m) => m !== defaulter);
+        group.recipientQueue = (group.recipientQueue || []).filter((m) => m !== defaulter);
+        group.totalCycles = group.members.length;
+        if (group.members.length < 2 || group.currentCycle > group.totalCycles) {
+          group.status = "completed";
+        }
+        store.saveGroup(group);
+        applied += 1;
+      } else if (eventName === "Replaced" && Array.isArray(value)) {
+        const [defaulter, replacement] = value;
+        group.members = (group.members || []).map((m) => (m === defaulter ? replacement : m));
+        group.recipientQueue = (group.recipientQueue || []).map((m) =>
+          m === defaulter ? replacement : m,
+        );
+        store.saveGroup(group);
+        applied += 1;
       }
     } catch {
       // Skip malformed/unrecognized events

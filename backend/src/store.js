@@ -1,102 +1,90 @@
 const fs = require("fs");
 const path = require("path");
+const { DatabaseSync } = require("node:sqlite");
 
-const DEFAULT_DB_PATH = path.join(__dirname, "..", "data", "rosca.json");
+const DEFAULT_DB_PATH = path.join(__dirname, "..", "data", "rosca.db");
 
-/**
- * Resolves the database file path or returns null for in-memory mode.
- */
-function resolveDbPath() {
-  if (process.env.DB_PATH === ":memory:") {
-    return null;
+function resolveSqlitePath() {
+  if (process.env.DB_PATH === ":memory:" || process.env.NODE_ENV === "test") {
+    return ":memory:";
   }
-  if (process.env.DB_PATH) {
-    return process.env.DB_PATH;
-  }
-  if (process.env.NODE_ENV === "test") {
-    return null;
-  }
-  return DEFAULT_DB_PATH;
+  return process.env.DB_PATH || DEFAULT_DB_PATH;
 }
 
-class JsonStore {
+class SqliteStore {
   constructor() {
-    this.groups = new Map();
+    this.db = null;
     this.reload();
   }
 
-  /**
-   * Loads groups from disk (if persistent mode is active).
-   */
   reload() {
-    const dbPath = resolveDbPath();
-    this.groups = new Map();
-    if (!dbPath) return;
-
-    try {
-      if (fs.existsSync(dbPath)) {
-        const raw = fs.readFileSync(dbPath, "utf8");
-        if (raw.trim()) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed.groups === "object") {
-            for (const [id, group] of Object.entries(parsed.groups)) {
-              this.groups.set(id, group);
-            }
-          }
-        }
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore close errors
       }
-    } catch (err) {
-      console.error("Failed to load store from disk:", err.message);
     }
-  }
-
-  /**
-   * Persists current store state atomically to disk.
-   */
-  _persist() {
-    const dbPath = resolveDbPath();
-    if (!dbPath) return;
-
-    const dir = path.dirname(dbPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    const dbPath = resolveSqlitePath();
+    if (dbPath !== ":memory:") {
+      const dir = path.dirname(dbPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
     }
-
-    const payload = {
-      groups: Object.fromEntries(this.groups.entries()),
-      updatedAt: Date.now(),
-    };
-
-    const tmpPath = `${dbPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
-    fs.renameSync(tmpPath, dbPath);
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS groups (
+        id TEXT PRIMARY KEY,
+        contract_group_id INTEGER,
+        data TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_groups_contract_id ON groups(contract_group_id);
+    `);
   }
 
   getGroup(id) {
-    return this.groups.get(id) || null;
+    const row = this.db
+      .prepare("SELECT data FROM groups WHERE id = ?")
+      .get(id);
+    return row ? JSON.parse(row.data) : null;
   }
 
   saveGroup(group) {
-    this.groups.set(group.id, group);
-    this._persist();
+    const now = Date.now();
+    const contractGroupId =
+      group.contractGroupId !== undefined && group.contractGroupId !== null
+        ? Number(group.contractGroupId)
+        : null;
+    this.db
+      .prepare(
+        `INSERT INTO groups (id, contract_group_id, data, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           contract_group_id = excluded.contract_group_id,
+           data = excluded.data,
+           updated_at = excluded.updated_at`,
+      )
+      .run(group.id, contractGroupId, JSON.stringify(group), now);
     return group;
   }
 
   listGroups(filterFn) {
-    const all = Array.from(this.groups.values());
+    const rows = this.db
+      .prepare("SELECT data FROM groups ORDER BY updated_at DESC")
+      .all();
+    const all = rows.map((r) => JSON.parse(r.data));
     return typeof filterFn === "function" ? all.filter(filterFn) : all;
   }
 
   deleteGroup(id) {
-    const deleted = this.groups.delete(id);
-    if (deleted) {
-      this._persist();
-    }
-    return deleted;
+    const res = this.db.prepare("DELETE FROM groups WHERE id = ?").run(id);
+    return res.changes > 0;
   }
 
   recordTransaction(groupId, txRecord) {
-    const group = this.groups.get(groupId);
+    const group = this.getGroup(groupId);
     if (!group) {
       throw new Error(`Group not found: ${groupId}`);
     }
@@ -108,12 +96,12 @@ class JsonStore {
       timestamp: txRecord.timestamp || Date.now(),
     };
     group.transactions.push(entry);
-    this._persist();
+    this.saveGroup(group);
     return entry;
   }
 
   getTransactions(groupId) {
-    const group = this.groups.get(groupId);
+    const group = this.getGroup(groupId);
     if (!group) {
       throw new Error(`Group not found: ${groupId}`);
     }
@@ -121,10 +109,10 @@ class JsonStore {
   }
 
   clear() {
-    this.groups.clear();
-    this._persist();
+    this.db.exec("DELETE FROM groups");
   }
 }
 
-module.exports = new JsonStore();
-module.exports.JsonStore = JsonStore;
+module.exports = new SqliteStore();
+module.exports.SqliteStore = SqliteStore;
+module.exports.JsonStore = SqliteStore;

@@ -216,6 +216,20 @@ router.post("/prepare", async (req, res) => {
       });
       return res.json(prepared);
     }
+    if (action === "replace_defaulter") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group || !group.contractGroupId) {
+        return res.status(400).json({ error: "On-chain contractGroupId is required." });
+      }
+      const prepared = await soroban.buildReplaceDefaulterTx({
+        contractGroupId: group.contractGroupId,
+        adminPublicKey: params.adminPublicKey || group.admin,
+        defaulterPublicKey: params.defaulterPublicKey,
+        replacementPublicKey: params.replacementPublicKey,
+      });
+      return res.json(prepared);
+    }
     if (action === "withdraw_collateral") {
       if (!groupId) return res.status(400).json({ error: "groupId is required." });
       const group = store.getGroup(groupId);
