@@ -4,13 +4,26 @@ import { useWallet } from '../context/WalletContext';
 import { createGroup } from '../lib/api';
 import { isValidStellarAddress } from '../lib/wallet';
 
+const STELLAR_ASSETS = [
+  { code: 'USDC', label: 'USDC (Circle USD)' },
+  { code: 'USDT0', label: 'USDT0 (Omnichain Tether)' },
+  { code: 'USDe', label: 'USDe (Ethena Synthetic USD)' },
+  { code: 'PYUSD', label: 'PYUSD (PayPal USD)' },
+  { code: 'EURC', label: 'EURC (Circle Euro)' },
+  { code: 'YLDS', label: 'YLDS (Yield-Bearing USD)' },
+  { code: 'XLM', label: 'XLM (Stellar Lumens)' },
+];
+
 export default function CreateGroup() {
   const router = useRouter();
   const { publicKey } = useWallet();
 
   const [name, setName] = useState('');
+  const [assetCode, setAssetCode] = useState('USDC');
   const [members, setMembers] = useState(['', '']);
   const [contributionXlm, setContributionXlm] = useState('10');
+  const [collateralUnits, setCollateralUnits] = useState('10');
+  const [keeperFeeBps, setKeeperFeeBps] = useState('50');
   const [cycleDurationDays, setCycleDurationDays] = useState('7');
   const [signingMode, setSigningMode] = useState('wallet'); // 'wallet' | 'secret'
   const [adminSecret, setAdminSecret] = useState('');
@@ -77,11 +90,16 @@ export default function CreateGroup() {
     }
 
     const contributionAmount = Math.round(xlm * 10_000_000);
+    const collateralAmount = Math.round((Number(collateralUnits) || 0) * 10_000_000);
+    const feeBps = Math.min(500, Math.max(0, Number(keeperFeeBps) || 0));
 
     const payload = {
       name: name.trim() || undefined,
+      assetCode,
       members: cleanedMembers,
       contributionAmount,
+      collateralAmount,
+      keeperFeeBps: feeBps,
       cycleDurationDays: days,
     };
 
@@ -118,7 +136,7 @@ export default function CreateGroup() {
           Create a Savings Circle
         </h1>
         <p className="text-sm text-gray-500 mb-6">
-          Configure members, cycle duration, and contribution amount in XLM.
+          Configure members, Stellar dollar/asset, collateral protection, and keeper incentives.
         </p>
 
         {error && (
@@ -144,7 +162,24 @@ export default function CreateGroup() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">
-                Contribution per Cycle (XLM)
+                Settlement Asset
+              </label>
+              <select
+                value={assetCode}
+                onChange={(e) => setAssetCode(e.target.value)}
+                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                {STELLAR_ASSETS.map((a) => (
+                  <option key={a.code} value={a.code}>
+                    {a.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Contribution per Cycle ({assetCode})
               </label>
               <input
                 type="number"
@@ -156,7 +191,9 @@ export default function CreateGroup() {
                 required
               />
             </div>
+          </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">
                 Cycle Duration (Days)
@@ -168,6 +205,34 @@ export default function CreateGroup() {
                 onChange={(e) => setCycleDurationDays(e.target.value)}
                 className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 required
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Collateral Deposit ({assetCode})
+              </label>
+              <input
+                type="number"
+                step="0.0000001"
+                min="0"
+                value={collateralUnits}
+                onChange={(e) => setCollateralUnits(e.target.value)}
+                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Keeper Fee (bps, max 500)
+              </label>
+              <input
+                type="number"
+                min="0"
+                max="500"
+                value={keeperFeeBps}
+                onChange={(e) => setKeeperFeeBps(e.target.value)}
+                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
           </div>
