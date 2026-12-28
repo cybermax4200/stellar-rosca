@@ -31,7 +31,13 @@ function mapErrorStatus(err) {
   const msg = (err && err.message) || "";
   const lower = msg.toLowerCase();
   if (lower.includes("not found")) return 404;
-  if (lower.includes("not part of") || lower.includes("only the group admin")) return 403;
+  if (
+    lower.includes("not part of") ||
+    lower.includes("only the group admin") ||
+    lower.includes("only group members") ||
+    lower.includes("not authorized")
+  )
+    return 403;
   if (lower.includes("already contributed") || lower.includes("already paused")) return 409;
   if (
     lower.includes("must equal") ||
@@ -271,10 +277,122 @@ router.post("/submit", async (req, res) => {
         members: req.body.members,
         contributionAmount: req.body.contributionAmount,
         cycleDurationDays: req.body.cycleDurationDays,
+        collateralAmount: req.body.collateralAmount,
+        keeperFeeBps: req.body.keeperFeeBps,
+        assetCode: req.body.assetCode,
+        tokenAddress: req.body.tokenAddress,
+        yieldVault: req.body.yieldVault,
+        oracle: req.body.oracle,
         contractGroupId,
         name: req.body.name,
       });
       return res.status(201).json({ txHash: result.txHash, group });
+    }
+    if (action === "deposit_collateral") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group) return res.status(404).json({ error: `Group not found: ${groupId}` });
+      const result = await soroban.submitSignedTx(signedXdr);
+      store.recordTransaction(group.id, {
+        type: "deposit_collateral",
+        cycle: group.currentCycle,
+        member: memberPublicKey || null,
+        amount: group.collateralAmount || 0,
+        txHash: result.txHash,
+      });
+      return res.json({ success: true, txHash: result.txHash, returnValue: result.returnValue });
+    }
+    if (action === "slash_defaulter") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group) return res.status(404).json({ error: `Group not found: ${groupId}` });
+      const result = await soroban.submitSignedTx(signedXdr);
+      const defaulter = req.body.defaulterPublicKey;
+      if (defaulter) {
+        if (!group.contributions) group.contributions = {};
+        if (!Array.isArray(group.contributions[group.currentCycle])) {
+          group.contributions[group.currentCycle] = [];
+        }
+        if (!group.contributions[group.currentCycle].includes(defaulter)) {
+          group.contributions[group.currentCycle].push(defaulter);
+        }
+        store.saveGroup(group);
+      }
+      store.recordTransaction(group.id, {
+        type: "slash_defaulter",
+        cycle: group.currentCycle,
+        caller: req.body.callerPublicKey || null,
+        defaulter: defaulter || null,
+        amount: group.contributionAmount || 0,
+        txHash: result.txHash,
+      });
+      return res.json({ success: true, txHash: result.txHash, returnValue: result.returnValue });
+    }
+    if (action === "evict_defaulter") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group) return res.status(404).json({ error: `Group not found: ${groupId}` });
+      const result = await soroban.submitSignedTx(signedXdr);
+      const defaulter = req.body.defaulterPublicKey;
+      if (defaulter) {
+        group.members = (group.members || []).filter((m) => m !== defaulter);
+        group.recipientQueue = (group.recipientQueue || []).filter((m) => m !== defaulter);
+        group.totalCycles = group.members.length;
+        if (group.members.length < 2 || group.currentCycle > group.totalCycles) {
+          group.status = "completed";
+        }
+        store.saveGroup(group);
+      }
+      store.recordTransaction(group.id, {
+        type: "evict_defaulter",
+        cycle: group.currentCycle,
+        caller: req.body.callerPublicKey || null,
+        defaulter: defaulter || null,
+        amount: 0,
+        txHash: result.txHash,
+      });
+      return res.json({ success: true, txHash: result.txHash, returnValue: result.returnValue });
+    }
+    if (action === "replace_defaulter") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group) return res.status(404).json({ error: `Group not found: ${groupId}` });
+      const result = await soroban.submitSignedTx(signedXdr);
+      const defaulter = req.body.defaulterPublicKey;
+      const replacement = req.body.replacementPublicKey;
+      if (defaulter && replacement) {
+        group.members = (group.members || []).map((m) => (m === defaulter ? replacement : m));
+        group.recipientQueue = (group.recipientQueue || []).map((m) =>
+          m === defaulter ? replacement : m,
+        );
+        store.saveGroup(group);
+      }
+      store.recordTransaction(group.id, {
+        type: "replace_defaulter",
+        cycle: group.currentCycle,
+        defaulter: defaulter || null,
+        replacement: replacement || null,
+        amount: group.collateralAmount || 0,
+        txHash: result.txHash,
+      });
+      return res.json({ success: true, txHash: result.txHash, returnValue: result.returnValue });
+    }
+    if (action === "withdraw_collateral") {
+      if (!groupId) return res.status(400).json({ error: "groupId is required." });
+      const group = store.getGroup(groupId);
+      if (!group) return res.status(404).json({ error: `Group not found: ${groupId}` });
+      const result = await soroban.submitSignedTx(signedXdr);
+      store.recordTransaction(group.id, {
+        type: "withdraw_collateral",
+        cycle: group.currentCycle,
+        member: memberPublicKey || null,
+        amount:
+          typeof result.returnValue === "number" || typeof result.returnValue === "bigint"
+            ? Number(result.returnValue)
+            : group.collateralAmount || 0,
+        txHash: result.txHash,
+      });
+      return res.json({ success: true, txHash: result.txHash, returnValue: result.returnValue });
     }
     if (action === "contribute") {
       if (!groupId) return res.status(400).json({ error: "groupId is required." });
@@ -310,6 +428,7 @@ router.post("/submit", async (req, res) => {
     if (action === "refund") {
       if (!groupId) return res.status(400).json({ error: "groupId is required." });
       const result = await refundCycle(groupId, {
+        callerPublicKey: req.body.callerPublicKey || req.body.adminPublicKey,
         adminPublicKey: req.body.adminPublicKey,
         signedXdr,
       });

@@ -76,7 +76,7 @@ export function WalletProvider({ children }) {
   async function signXdr(xdr, networkPassphrase) {
     if (walletMode !== 'freighter' || !isFreighterInstalled()) {
       throw new Error(
-        'Freighter extension is required to sign XDR transactions in wallet mode.',
+        'Varial, Freighter, or MetaMask Stellar wallet is required to sign XDR transactions in wallet mode.',
       );
     }
     return signWithFreighter(xdr, networkPassphrase);

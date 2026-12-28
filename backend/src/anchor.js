@@ -6,19 +6,30 @@
 const DEFAULT_ANCHOR_DOMAIN =
   process.env.STELLAR_ANCHOR_DOMAIN || "testanchor.stellar.org";
 
+const HOSTNAME_RE =
+  /^(?=.{1,253}$)(?!-)(?:[a-zA-Z0-9-]{1,63}(?<!-)\.)+[a-zA-Z]{2,63}$/;
+
+function assertValidDomain(domain) {
+  if (typeof domain !== "string" || !HOSTNAME_RE.test(domain.trim())) {
+    throw new Error(`Invalid anchor domain: ${domain}`);
+  }
+  return domain.trim().toLowerCase();
+}
+
 /**
  * Discovers the TRANSFER_SERVER_SEP0024 endpoint from an anchor's stellar.toml.
  */
 async function discoverSep24Server(domain = DEFAULT_ANCHOR_DOMAIN) {
-  const url = `https://${domain}/.well-known/stellar.toml`;
+  const safeDomain = assertValidDomain(domain);
+  const url = `https://${safeDomain}/.well-known/stellar.toml`;
   const res = await fetch(url);
   if (!res.ok) {
-    throw new Error(`Failed to fetch stellar.toml from ${domain}: ${res.status}`);
+    throw new Error(`Failed to fetch stellar.toml from ${safeDomain}: ${res.status}`);
   }
   const toml = await res.text();
   const match = toml.match(/TRANSFER_SERVER_SEP0024\s*=\s*"([^"]+)"/);
   if (!match) {
-    throw new Error(`TRANSFER_SERVER_SEP0024 not found in ${domain} stellar.toml`);
+    throw new Error(`TRANSFER_SERVER_SEP0024 not found in ${safeDomain} stellar.toml`);
   }
   return match[1].replace(/\/$/, "");
 }

@@ -537,15 +537,21 @@ async function unpauseGroup(groupId, options = {}) {
 }
 
 /**
- * Refunds all current-cycle contributions after the cycle deadline has elapsed (admin only).
+ * Refunds all current-cycle contributions after the cycle deadline has elapsed.
+ * Callable by any group member or the admin (matching the Soroban contract).
  */
 async function refundCycle(groupId, options = {}) {
   const group = store.getGroup(groupId);
   if (!group) {
     throw new Error(`Group not found: ${groupId}`);
   }
-  const adminPublicKey = resolveAdminPublicKey(options);
-  assertAdmin(group, adminPublicKey);
+  const callerPublicKey =
+    options.callerPublicKey || resolveAdminPublicKey(options);
+  const isMember =
+    Array.isArray(group.members) && group.members.includes(callerPublicKey);
+  if (callerPublicKey !== group.admin && !isMember) {
+    throw new Error("Only group members or admin can refund an overdue cycle.");
+  }
 
   if (group.status === "completed") {
     throw new Error("Group is already completed.");
@@ -559,7 +565,7 @@ async function refundCycle(groupId, options = {}) {
 
   const txResult = await resolveAdminTxOrPrepare(
     group,
-    adminPublicKey,
+    callerPublicKey,
     options,
     soroban.buildRefundCycleTx,
     "refund",
@@ -583,7 +589,7 @@ async function refundCycle(groupId, options = {}) {
   store.recordTransaction(group.id, {
     type: "refund",
     cycle: group.currentCycle,
-    admin: adminPublicKey,
+    caller: callerPublicKey,
     refundedMembers,
     amount: refundedAmount,
     txHash: txResult.txHash,
