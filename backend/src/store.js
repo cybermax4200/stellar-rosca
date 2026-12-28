@@ -13,7 +13,9 @@ const DEFAULT_DB_PATH = path.join(__dirname, "..", "data", "rosca.db");
 const DEFAULT_JSON_PATH = path.join(__dirname, "..", "data", "rosca.json");
 
 function isMemoryMode() {
-  return process.env.DB_PATH === ":memory:" || process.env.NODE_ENV === "test";
+  if (process.env.DB_PATH === ":memory:") return true;
+  if (process.env.DB_PATH) return false;
+  return process.env.NODE_ENV === "test";
 }
 
 function resolveSqlitePath() {
